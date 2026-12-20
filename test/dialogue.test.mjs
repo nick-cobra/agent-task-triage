@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import vm from "node:vm";
 import {
   CHALLENGER_RESPONSE_SCHEMA,
   applyReview,
@@ -163,13 +164,15 @@ const ALLOWED_CORE_EXPORT_RE = /^export\s+(?:const|function|class|let|var|defaul
 const COMMENT_OR_WS = "(?:\\s|/\\*[\\s\\S]*?\\*/|//[^\\n\\r\\u2028\\u2029]*)*";
 const COMPUTED_CALL_RE = new RegExp(`\\]${COMMENT_OR_WS}\\(`);
 const COMPUTED_BRACKET_RE = new RegExp(
-  `(?:[A-Za-z0-9_$\\)\\]}]|\\?\\.)${COMMENT_OR_WS}\\[([^\\]]+)\\]`,
+  `(?<=[A-Za-z0-9_$\\)\\]}]|\\?\\.)${COMMENT_OR_WS}\\[([^\\]]+)\\]`,
   "g",
 );
 const ALLOWED_NUMERIC_INDEX_RE =
   /^\s*(?:[0-9]+|i|j|index\s*\+\s*1|[A-Za-z0-9_.]+\.length\s*-\s*1|\$\{(?:i|index)\})\s*$/;
-const INDEX_ASSIGN_RE =
-  /\b(i|j|index)\s*(?:(?<!=)=(?!=)|\+=|-=|\*=|\/=|%=|\?\?=|\|\|=|&&=)\s*([^;,\n)]+)/g;
+const INDEX_ASSIGN_RE = new RegExp(
+  `\\b(i|j|index)${COMMENT_OR_WS}(?:(?<!=)=(?!=)|\\+=|-=|\\*=|\\/=|%=|\\?\\?=|\\|\\|=|&&=)${COMMENT_OR_WS}([^;,\\n)]+)`,
+  "g",
+);
 const INDEX_DESTRUCTURE_ASSIGN_RE =
   /(?<![A-Za-z0-9_$)\]}])(?:\[|\{)[^\]}\n;]*\b(?:i|j|index)\b[^\]}\n;]*(?:\]|\})\s*(?<![=!<>])=(?![=>])/;
 
@@ -224,6 +227,7 @@ function findCorePurityViolations(source) {
       /\bFunction\b/,
       /\beval\b/,
       /\bconstructor\b/,
+      /\bReflect\b/,
     ]) {
       if (forbidden.test(view)) {
         violations.push(`forbidden reference ${forbidden}`);
@@ -296,6 +300,9 @@ describe("pure readiness dialogue core", () => {
       "const a = `con${'structor'.trim()}`, b = `fet${'ch'.trim()}`; const F = ({})[a][a]; const g = F('return this')(); const f = g[b]; f('https://x');",
       "const i = 'fetch'; const f = root[i]; f('https://x');",
       "let i=0;i=['con','structor'].join('');const F=({})[i][i];i=['fet','ch'].join('');const f=F('return this')()[i];f('https://x');",
+      "let i;i/**/=['con','structor'].join('');const F=({})[i][i];i/**/=['fet','ch'].join('');const f=F('return this')()[i];f('https://x');",
+      "const c=['con','structor'].join(''),k=['fet','ch'].join('');const F=[{}][0][c];const G=[F][0][c];const f=[G('return this')()][0][k];f('https://x');",
+      "const k=['con','structor'].join('');const F=Reflect.get(Reflect.get({},k),k);const f=Reflect.get(F('return this')(),['fet','ch'].join(''));f('https://x');",
       "let i = 0; [i] = ['fetch']; const f = root[i]; f('https://x');",
       "root[buildKey()]('https://x')",
       "root[`fet${'ch'}`]('https://x')",
@@ -333,6 +340,54 @@ describe("pure readiness dialogue core", () => {
       const source = readFileSync(new URL(file, coreDirUrl), "utf8");
       assert.deepEqual(findCorePurityViolations(source), [], `${file} violated purity rules`);
     }
+
+    // Runtime sandbox verification: core executes cleanly with no fetch/process/require and poisoned Date.now/Math.random
+    const schemasSrc = readFileSync(new URL("schemas.mjs", coreDirUrl), "utf8").replace(
+      /^export\s+/gm,
+      "",
+    );
+    const dialogueSrc = readFileSync(new URL("dialogue.mjs", coreDirUrl), "utf8")
+      .replace(
+        /^import\s+\{([\s\S]*?)\}\s+from\s+["']\.\/schemas\.mjs["'];/m,
+        "const {$1} = __schemas;",
+      )
+      .replace(/^export\s+/gm, "");
+    const sandbox = vm.createContext({ URL });
+    vm.runInContext(
+      "Date.now = () => { throw new Error('Date.now forbidden'); }; Math.random = () => { throw new Error('Math.random forbidden'); };",
+      sandbox,
+    );
+    const sandboxResult = vm.runInContext(
+      `(() => {
+        const __schemas = (() => {
+          ${schemasSrc}
+          return {
+            SCHEMA_VERSION,
+            validateAnswer,
+            validateChallengerRequest,
+            validateChallengerResponse,
+            validatePolicy,
+            validateRunnerBinding,
+            validateSession,
+            validateTaskSnapshot,
+          };
+        })();
+        ${dialogueSrc}
+        const task = ${JSON.stringify(makeTask())};
+        const policy = ${JSON.stringify(makePolicy())};
+        const runnerBinding = ${JSON.stringify(makeBinding())};
+        const response = ${JSON.stringify(makeResponse())};
+        const created = createSession({ id: "sb-1", assessmentId: "a1", task, runnerBinding });
+        if (!created.ok) return { step: "createSession", res: created };
+        const prep = prepareReview({ session: created.value, task, policy, runnerBinding });
+        if (!prep.ok) return { step: "prepareReview", res: prep };
+        const applied = applyReview({ session: created.value, task, policy, runnerBinding, response });
+        return { ok: applied.ok, verdict: applied.ok ? applied.value.verdict : null };
+      })()`,
+      sandbox,
+    );
+    assert.equal(sandboxResult.ok, true);
+    assert.equal(sandboxResult.verdict, "ready");
 
     const task = makeTask();
     const policy = makePolicy();
