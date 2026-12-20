@@ -140,8 +140,11 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "else",
 ]);
 
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+
 function canStartRegex(prevToken) {
   if (!prevToken) return true;
+  if (prevToken.type === "control-close-paren") return true;
   if (prevToken.type === "ident") return REGEX_PRECEDING_KEYWORDS.has(prevToken.value);
   if (prevToken.type === "punct") {
     return prevToken.value !== ")" && prevToken.value !== "]" && prevToken.value !== "}";
@@ -165,9 +168,25 @@ function readUnicodeEscape(source, start) {
   return { char: String.fromCharCode(Number.parseInt(hex, 16)), nextIndex: start + 6 };
 }
 
+function readStringEscape(source, start) {
+  const unicode = readUnicodeEscape(source, start);
+  if (unicode) return unicode;
+  if (source[start] === "\\" && source[start + 1] === "x") {
+    const hex = source.slice(start + 2, start + 4);
+    if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+      return { char: String.fromCharCode(Number.parseInt(hex, 16)), nextIndex: start + 4 };
+    }
+  }
+  if (source[start] === "\\" && start + 1 < source.length) {
+    return { char: source[start + 1], nextIndex: start + 2 };
+  }
+  return null;
+}
+
 function tokenizeJs(source) {
   const tokens = [];
   const templateBraceStack = [];
+  const parenStack = [];
   let i = 0;
   const len = source.length;
 
@@ -176,8 +195,9 @@ function tokenizeJs(source) {
     while (i < len) {
       const c = source[i];
       if (c === "\\" && i + 1 < len) {
-        val += source[i + 1];
-        i += 2;
+        const esc = readStringEscape(source, i);
+        val += esc.char;
+        i = esc.nextIndex;
         continue;
       }
       if (c === "`") {
@@ -251,8 +271,9 @@ function tokenizeJs(source) {
       while (i < len) {
         const c = source[i];
         if (c === "\\" && i + 1 < len) {
-          val += source[i + 1];
-          i += 2;
+          const esc = readStringEscape(source, i);
+          val += esc.char;
+          i = esc.nextIndex;
           continue;
         }
         i += 1;
@@ -265,6 +286,19 @@ function tokenizeJs(source) {
     if (ch === "`") {
       i += 1;
       scanTemplateChunk();
+      continue;
+    }
+    if (ch === "(") {
+      const prev = tokens[tokens.length - 1];
+      parenStack.push(prev?.type === "ident" && CONTROL_PAREN_KEYWORDS.has(prev.value));
+      tokens.push({ type: "punct", value: "(" });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      const isControl = parenStack.length > 0 ? parenStack.pop() : false;
+      tokens.push({ type: isControl ? "control-close-paren" : "punct", value: ")" });
+      i += 1;
       continue;
     }
     if (ch === "{" && templateBraceStack.length > 0) {
@@ -283,6 +317,16 @@ function tokenizeJs(source) {
       templateBraceStack[templateBraceStack.length - 1] -= 1;
       tokens.push({ type: "punct", value: "}" });
       i += 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let num = ch;
+      i += 1;
+      while (i < len && /[0-9a-zA-Z_.]/.test(source[i])) {
+        num += source[i];
+        i += 1;
+      }
+      tokens.push({ type: "number", value: num });
       continue;
     }
     const esc = ch === "\\" ? readUnicodeEscape(source, i) : null;
@@ -321,19 +365,15 @@ const FORBIDDEN_CORE_IDENTS = new Set([
   "require",
   "globalThis",
 ]);
+const FORBIDDEN_LITERAL_KEYS = new Set(["fetch", "process", "Date", "Math", "require"]);
 
 function findCorePurityViolations(source) {
   const tokens = tokenizeJs(source);
   const violations = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (
-      tok.type === "punct" &&
-      tok.value === "[" &&
-      tokens[i + 1]?.type === "string" &&
-      FORBIDDEN_CORE_IDENTS.has(tokens[i + 1].value)
-    ) {
-      violations.push(`forbidden computed property "${tokens[i + 1].value}"`);
+    if (tok.type === "string" && FORBIDDEN_LITERAL_KEYS.has(tok.value)) {
+      violations.push(`forbidden literal key "${tok.value}"`);
       continue;
     }
     if (tok.type !== "ident") continue;
@@ -412,6 +452,14 @@ describe("pure readiness dialogue core", () => {
       true,
     );
     assert.equal(
+      findCorePurityViolations("if (true) /[//]/.test('x'); fetch('x');").length > 0,
+      true,
+    );
+    assert.equal(
+      findCorePurityViolations("const n = 1 / process.pid;").length > 0,
+      true,
+    );
+    assert.equal(
       findCorePurityViolations("// comment\rimport fs from 'node:fs';").length > 0,
       true,
     );
@@ -435,6 +483,10 @@ describe("pure readiness dialogue core", () => {
     assert.equal(findCorePurityViolations("\\u{66}etch('x')").length > 0, true);
     assert.equal(findCorePurityViolations("globalThis['fetch']('x')").length > 0, true);
     assert.equal(findCorePurityViolations("globalThis['Date'].now()").length > 0, true);
+    assert.equal(findCorePurityViolations("global[('fetch')]('x')").length > 0, true);
+    assert.equal(findCorePurityViolations("const { 'fetch': f } = global; f('x');").length > 0, true);
+    assert.equal(findCorePurityViolations("global['\\u0066etch']('x')").length > 0, true);
+    assert.equal(findCorePurityViolations("global['\\x66etch']('x')").length > 0, true);
     assert.equal(findCorePurityViolations("root['fetch']('x')").length > 0, true);
     assert.equal(findCorePurityViolations("Date['now']()").length > 0, true);
     assert.equal(findCorePurityViolations("Date?.now()").length > 0, true);
@@ -1205,11 +1257,12 @@ describe("pure readiness dialogue core", () => {
       }),
       "INVALID_SESSION_HISTORY",
     );
-    // (3) r.revision !== r.taskSnapshot.revision
+    // (3) r.revision !== r.taskSnapshot.revision (session.revision matches r.revision so snapshot check is isolated)
     assertRefusal(
       prepareReview({
         session: {
           ...r1Session,
+          revision: "rev-other",
           rounds: [{ ...r1Session.rounds[0], revision: "rev-other" }],
         },
         task: task1,
@@ -1327,7 +1380,13 @@ describe("pure readiness dialogue core", () => {
           ...r1Session,
           rounds: [
             r1Session.rounds[0],
-            { ...badR2Base, resolutions: [makeResolution({ findingId: "NOPE" })] },
+            {
+              ...badR2Base,
+              resolutions: [
+                makeResolution({ findingId: "F1" }),
+                makeResolution({ findingId: "NOPE" }),
+              ],
+            },
           ],
         },
         task: task1,
