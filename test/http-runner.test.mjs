@@ -337,20 +337,45 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
         assert.equal(redirectTargetHit, false);
         assert.equal(requestCount, 1);
 
-        // opaqueredirect via mock fetchImpl -> RUNNER_REDIRECT_REFUSED (single attempt)
+        // opaqueredirect via mock fetchImpl (including non-promise body.cancel) -> RUNNER_REDIRECT_REFUSED (single attempt)
         let opaqueCalls = 0;
         const opaqueRes = await makeRunner(
           {},
           {
             fetchImpl: async () => {
               opaqueCalls += 1;
-              return { type: "opaqueredirect", status: 0, body: null };
+              return {
+                type: "opaqueredirect",
+                status: 0,
+                body: {
+                  cancel() {
+                    return undefined;
+                  },
+                },
+              };
             },
           },
         ).run(makeRequest());
         assert.equal(opaqueRes.ok, false);
         assert.equal(opaqueRes.code, "RUNNER_REDIRECT_REFUSED");
         assert.equal(opaqueCalls, 1);
+
+        // 401 echoing trimmed form of a whitespace-padded API key -> redacted in result
+        const trimmedSecret = "sk-padded-secret-token-7777";
+        const paddedSecret = `  ${trimmedSecret}\n`;
+        const paddedRes = await makeRunner(
+          {},
+          {
+            env: { TEST_API_KEY: paddedSecret },
+            fetchImpl: async () =>
+              new Response(`unauthorized token ${trimmedSecret}`, { status: 401 }),
+          },
+        ).run(makeRequest());
+        assert.equal(paddedRes.ok, false);
+        assert.equal(paddedRes.code, "RUNNER_AUTH_ERROR");
+        assert.equal(paddedRes.message.includes(trimmedSecret), false);
+        assert.equal(paddedRes.message.includes(paddedSecret), false);
+        assert.equal(paddedRes.message.includes("[REDACTED]"), true);
 
         // Invalid NaN status -> RUNNER_NETWORK_ERROR (never enters 2xx path)
         const nanStatusRes = await makeRunner(
@@ -510,11 +535,20 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
     assert.equal(missingFlags.status, 1);
     assert.match(missingFlags.stderr, /required options/);
 
-    // Unknown flag -> exit 1
-    const unknownFlag = spawnSync(process.execPath, [wrapperPath, "--bogus", "1"], {
-      encoding: "utf8",
-    });
+    // Unknown flag carrying the env API key -> exit 1, empty stdout, non-empty redacted stderr
+    const flagSecret = "sk-unknown-flag-secret-value-9999";
+    const unknownFlag = spawnSync(
+      process.execPath,
+      [wrapperPath, "--api-key-env", "TEST_API_KEY", `--${flagSecret}`],
+      {
+        encoding: "utf8",
+        env: { ...process.env, TEST_API_KEY: flagSecret },
+      },
+    );
     assert.equal(unknownFlag.status, 1);
+    assert.equal(unknownFlag.stdout, "");
+    assert.equal(unknownFlag.stderr.trim().length > 0, true);
+    assert.equal(unknownFlag.stderr.includes(flagSecret), false);
 
     // Duplicate flag -> exit 1
     const dupFlag = spawnSync(

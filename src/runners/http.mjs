@@ -37,6 +37,17 @@ function safeErrorMessage(err, fallback) {
   }
 }
 
+function cancelQuietly(target) {
+  try {
+    const result = target?.cancel?.();
+    if (result !== undefined && result !== null) {
+      Promise.resolve(result).catch(() => {});
+    }
+  } catch {
+    // Best-effort cancellation.
+  }
+}
+
 async function readBoundedStream(body, maxBytes, signal) {
   if (!body || typeof body.getReader !== "function") {
     return { truncated: false, text: "" };
@@ -65,13 +76,13 @@ async function readBoundedStream(body, maxBytes, signal) {
       const buf = value instanceof Uint8Array ? value : Buffer.from(value);
       totalBytes += buf.byteLength;
       if (totalBytes > maxBytes) {
-        reader.cancel().catch(() => {});
+        cancelQuietly(reader);
         return { truncated: true, text: "" };
       }
       chunks.push(buf);
     }
   } catch (err) {
-    reader.cancel().catch(() => {});
+    cancelQuietly(reader);
     throw err;
   } finally {
     if (abortDisposable) {
@@ -158,13 +169,20 @@ export function createHttpRunner(config, options) {
   const targetUrl = `${runnerConfig.endpoint.replace(/\/+$/, "")}/v1/chat/completions`;
 
   async function run(request, runOptions) {
-    let apiKey;
+    let rawApiKey;
     try {
-      apiKey = env[runnerConfig.apiKeyEnv];
+      rawApiKey = env[runnerConfig.apiKeyEnv];
     } catch {
-      apiKey = undefined;
+      rawApiKey = undefined;
     }
-    const secretValues = typeof apiKey === "string" && apiKey.length > 0 ? [apiKey] : [];
+    const trimmedApiKey = typeof rawApiKey === "string" ? rawApiKey.trim() : "";
+    const secretValues = [];
+    if (typeof rawApiKey === "string" && rawApiKey.length > 0) {
+      secretValues.push(rawApiKey);
+    }
+    if (trimmedApiKey.length > 0 && trimmedApiKey !== rawApiKey) {
+      secretValues.push(trimmedApiKey);
+    }
     const redact = (msg) => redactSecrets(msg, secretValues);
     const failRedacted = (code, msg) => fail(code, redact(msg));
 
@@ -188,7 +206,7 @@ export function createHttpRunner(config, options) {
         return failRedacted("RUNNER_ABORTED", "http runner aborted before start");
       }
 
-      if (typeof apiKey !== "string" || apiKey.trim().length === 0) {
+      if (trimmedApiKey.length === 0) {
         return failRedacted(
           "MISSING_API_KEY",
           `missing required API key environment variable "${runnerConfig.apiKeyEnv}"`,
@@ -228,7 +246,7 @@ export function createHttpRunner(config, options) {
         redirect: "manual",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${apiKey}`,
+          authorization: `Bearer ${trimmedApiKey}`,
         },
         body: payload,
         signal: controller.signal,
@@ -249,7 +267,7 @@ export function createHttpRunner(config, options) {
         response.type === "opaqueredirect" ||
         (response.status >= 300 && response.status <= 399)
       ) {
-        response.body?.cancel?.().catch(() => {});
+        cancelQuietly(response.body);
         return failRedacted(
           "RUNNER_REDIRECT_REFUSED",
           `HTTP redirects are not allowed (status ${response.status})`,

@@ -84,8 +84,12 @@ async function main() {
     config.timeoutSeconds = Number.parseInt(timeoutRaw, 10);
   }
 
-  const apiKey = typeof process.env[apiKeyEnv] === "string" ? process.env[apiKeyEnv] : "";
-  const redact = (msg) => redactSecrets(msg, apiKey ? [apiKey] : []);
+  const rawApiKey = typeof process.env[apiKeyEnv] === "string" ? process.env[apiKeyEnv] : "";
+  const trimmedApiKey = rawApiKey.trim();
+  const secretValues = [];
+  if (rawApiKey.length > 0) secretValues.push(rawApiKey);
+  if (trimmedApiKey.length > 0 && trimmedApiKey !== rawApiKey) secretValues.push(trimmedApiKey);
+  const redact = (msg) => redactSecrets(msg, secretValues);
 
   const runnerRes = createHttpRunner(config);
   if (!runnerRes.ok) {
