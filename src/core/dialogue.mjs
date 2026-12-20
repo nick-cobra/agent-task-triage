@@ -69,9 +69,9 @@ function buildChallengerResponseSchema() {
 function deepFreeze(value) {
   if (value && typeof value === "object") {
     Object.freeze(value);
-    const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i += 1) {
-      deepFreeze(value[keys[i]]);
+    const values = Object.values(value);
+    for (let i = 0; i < values.length; i += 1) {
+      deepFreeze(values[i]);
     }
   }
   return value;
@@ -109,9 +109,18 @@ function checkUnknownProperties(obj, allowedKeys, path) {
 function readField(obj, key, path, required) {
   const fieldPath = `${path}.${key}`;
   const desc = Object.getOwnPropertyDescriptor(obj, key);
-  if (!desc || !desc.enumerable) {
+  if (!desc) {
     if (required) {
       return fail("MISSING_FIELD", `${fieldPath}: missing required field`);
+    }
+    return { ok: true, present: false, value: undefined };
+  }
+  if (!desc.enumerable) {
+    if (required) {
+      return fail("MISSING_FIELD", `${fieldPath}: missing required field`);
+    }
+    if (!Object.hasOwn(desc, "value")) {
+      return fail("INVALID_TYPE", `${fieldPath}: accessor properties are not allowed`);
     }
     return { ok: true, present: false, value: undefined };
   }

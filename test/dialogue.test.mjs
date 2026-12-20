@@ -162,9 +162,13 @@ const ALLOWED_STATIC_IMPORT_RE =
 const ALLOWED_CORE_EXPORT_RE = /^export\s+(?:const|function|class|let|var|default)\b/;
 const COMMENT_OR_WS = "(?:\\s|/\\*[\\s\\S]*?\\*/|//[^\\n\\r\\u2028\\u2029]*)*";
 const COMPUTED_CALL_RE = new RegExp(`\\]${COMMENT_OR_WS}\\(`);
-const COMPUTED_EXPR_BRACKET_RE = new RegExp(
-  `(?:[A-Za-z0-9_$\\)\\]}]|\\?\\.)${COMMENT_OR_WS}\\[[^\\]]*["'\`(]`,
+const COMPUTED_BRACKET_RE = new RegExp(
+  `(?:[A-Za-z0-9_$\\)\\]}]|\\?\\.)${COMMENT_OR_WS}\\[([^\\]]+)\\]`,
+  "g",
 );
+const ALLOWED_NUMERIC_INDEX_RE =
+  /^\s*(?:[0-9]+|i|j|index\s*\+\s*1|[A-Za-z0-9_.]+\.length\s*-\s*1|\$\{(?:i|index)\})\s*$/;
+const LOOP_INDEX_DECL_RE = /\b(?:let|const|var)\s+(i|j)\s*=\s*([^;,\n]+)/g;
 
 function findCorePurityViolations(source) {
   const views = [
@@ -178,8 +182,18 @@ function findCorePurityViolations(source) {
     if (COMPUTED_CALL_RE.test(view)) {
       violations.push("disallowed computed property invocation");
     }
-    if (COMPUTED_EXPR_BRACKET_RE.test(view)) {
-      violations.push("disallowed computed expression property access");
+    for (const match of view.matchAll(COMPUTED_BRACKET_RE)) {
+      const expr = match[1];
+      // Skip regex character classes like /^[A-Z_][A-Z0-9_]*$/ or /^[0-9a-f]{64}$/
+      if (expr === "A-Z0-9_" || expr === "A-Z_" || expr === "0-9a-f") continue;
+      if (!ALLOWED_NUMERIC_INDEX_RE.test(expr)) {
+        violations.push(`disallowed computed bracket access "[${expr}]"`);
+      }
+    }
+    for (const match of view.matchAll(LOOP_INDEX_DECL_RE)) {
+      if (!/^[0-9]+$/.test(match[2].trim())) {
+        violations.push(`non-numeric index variable "${match[1]}" initializer "${match[2].trim()}"`);
+      }
     }
     for (const forbidden of [
       /\bfetch\b/,
@@ -261,6 +275,8 @@ describe("pure readiness dialogue core", () => {
       "({})[`con${'structor'}`][`con${'structor'}`]('return this')()[`fet${'ch'}`]('https://x')",
       "({})[`con${'structor'.trim()}`][`con${'structor'.trim()}`]('return this')()[`fet${'ch'.trim()}`]('https://x')",
       "const f = root[`fet${'ch'.trim()}`]; f('https://x');",
+      "const a = `con${'structor'.trim()}`, b = `fet${'ch'.trim()}`; const F = ({})[a][a]; const g = F('return this')(); const f = g[b]; f('https://x');",
+      "const i = 'fetch'; const f = root[i]; f('https://x');",
       "root[buildKey()]('https://x')",
       "root[`fet${'ch'}`]('https://x')",
       "const { 'fetch': f } = global; f('x');",
@@ -906,6 +922,41 @@ describe("pure readiness dialogue core", () => {
     assertRefusal(accessorRes, "INVALID_TYPE");
     assert.equal(getterCalled, false);
     assert.match(accessorRes.message, /accessor/);
+
+    // Non-enumerable optional accessors -> INVALID_TYPE without invoking getter
+    let priorGetterCalled = false;
+    const nonEnumPriorInput = { id: "s", assessmentId: "a", task: task1, runnerBinding };
+    Object.defineProperty(nonEnumPriorInput, "priorAssessments", {
+      enumerable: false,
+      get() {
+        priorGetterCalled = true;
+        return [];
+      },
+    });
+    const nonEnumPriorRes = createSession(nonEnumPriorInput);
+    assertRefusal(nonEnumPriorRes, "INVALID_TYPE");
+    assert.equal(priorGetterCalled, false);
+
+    let answersGetterCalled = false;
+    const nonEnumAnswersInput = { session, task: task1, policy, runnerBinding };
+    Object.defineProperty(nonEnumAnswersInput, "answers", {
+      enumerable: false,
+      get() {
+        answersGetterCalled = true;
+        return [];
+      },
+    });
+    const nonEnumAnswersRes = prepareReview(nonEnumAnswersInput);
+    assertRefusal(nonEnumAnswersRes, "INVALID_TYPE");
+    assert.equal(answersGetterCalled, false);
+
+    // Non-enumerable required key -> MISSING_FIELD
+    const nonEnumReqInput = { assessmentId: "a", task: task1, runnerBinding };
+    Object.defineProperty(nonEnumReqInput, "id", {
+      enumerable: false,
+      value: "s-hidden",
+    });
+    assertRefusal(createSession(nonEnumReqInput), "MISSING_FIELD");
 
     const hostileProxy = new Proxy(
       {},
