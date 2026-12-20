@@ -35,8 +35,8 @@ async function main() {
         "timeout-seconds": { type: "string" },
       },
     });
-  } catch (err) {
-    process.stderr.write(`http-command-wrapper: ${err?.message ?? "invalid arguments"}\n`);
+  } catch {
+    process.stderr.write("http-command-wrapper: invalid command-line arguments\n");
     process.exitCode = 1;
     return;
   }

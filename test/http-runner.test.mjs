@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import { describe, it } from "node:test";
@@ -285,26 +285,47 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
             { env: { TEST_API_KEY: apiKey }, ...extraOpts },
           ).value;
 
-        // Preflight MISSING_API_KEY sends 0 requests
+        // Preflight MISSING_API_KEY sends 0 fetchImpl calls and 0 server requests
         requestCount = 0;
-        const missingRes = await makeRunner({}, { env: {} }).run(makeRequest());
+        let preflightFetchCalls = 0;
+        const missingRes = await makeRunner(
+          {},
+          {
+            env: {},
+            fetchImpl: async (...args) => {
+              preflightFetchCalls += 1;
+              return fetch(...args);
+            },
+          },
+        ).run(makeRequest());
         assert.equal(missingRes.ok, false);
         assert.equal(missingRes.code, "MISSING_API_KEY");
         assert.equal(missingRes.message.includes("TEST_API_KEY"), true);
+        assert.equal(preflightFetchCalls, 0);
         assert.equal(requestCount, 0);
 
-        // Pre-aborted signal settles before setImmediate and sends 0 requests
+        // Pre-aborted signal settles before setImmediate and sends 0 fetchImpl calls
         const preAbort = new AbortController();
         preAbort.abort();
         let immFired = false;
+        let preAbortFetchCalls = 0;
         const imm = setImmediate(() => {
           immFired = true;
         });
-        const preAbortRes = await makeRunner().run(makeRequest(), { signal: preAbort.signal });
+        const preAbortRes = await makeRunner(
+          {},
+          {
+            fetchImpl: async (...args) => {
+              preAbortFetchCalls += 1;
+              return fetch(...args);
+            },
+          },
+        ).run(makeRequest(), { signal: preAbort.signal });
         clearImmediate(imm);
         assert.equal(immFired, false);
         assert.equal(preAbortRes.ok, false);
         assert.equal(preAbortRes.code, "RUNNER_ABORTED");
+        assert.equal(preAbortFetchCalls, 0);
         assert.equal(requestCount, 0);
 
         // 302 redirect refused, redirect target never hit, 1 request only
@@ -316,15 +337,30 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
         assert.equal(redirectTargetHit, false);
         assert.equal(requestCount, 1);
 
-        // opaqueredirect via mock fetchImpl -> RUNNER_REDIRECT_REFUSED
+        // opaqueredirect via mock fetchImpl -> RUNNER_REDIRECT_REFUSED (single attempt)
+        let opaqueCalls = 0;
         const opaqueRes = await makeRunner(
           {},
           {
-            fetchImpl: async () => ({ type: "opaqueredirect", status: 0, body: null }),
+            fetchImpl: async () => {
+              opaqueCalls += 1;
+              return { type: "opaqueredirect", status: 0, body: null };
+            },
           },
         ).run(makeRequest());
         assert.equal(opaqueRes.ok, false);
         assert.equal(opaqueRes.code, "RUNNER_REDIRECT_REFUSED");
+        assert.equal(opaqueCalls, 1);
+
+        // Invalid NaN status -> RUNNER_NETWORK_ERROR (never enters 2xx path)
+        const nanStatusRes = await makeRunner(
+          {},
+          {
+            fetchImpl: async () => ({ status: Number.NaN, body: null }),
+          },
+        ).run(makeRequest());
+        assert.equal(nanStatusRes.ok, false);
+        assert.equal(nanStatusRes.code, "RUNNER_NETWORK_ERROR");
 
         // 401 redaction across raw index 512
         mode = "401-boundary";
@@ -377,11 +413,13 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
         assert.equal(bigRes.code, "RUNNER_OUTPUT_TOO_LARGE");
         assert.equal(requestCount, 1);
 
-        // Network failure -> RUNNER_NETWORK_ERROR (redacted)
+        // Network failure -> RUNNER_NETWORK_ERROR (single attempt, redacted, safe against hostile error getter)
+        let netCalls = 0;
         const netRes = await makeRunner(
           {},
           {
             fetchImpl: async () => {
+              netCalls += 1;
               throw new Error(`connection refused with ${apiKey}`);
             },
           },
@@ -390,12 +428,64 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
         assert.equal(netRes.code, "RUNNER_NETWORK_ERROR");
         assert.equal(netRes.message.includes(apiKey), false);
         assert.equal(netRes.message.includes("[REDACTED]"), true);
+        assert.equal(netCalls, 1);
 
-        // Stalled body stream timeout -> RUNNER_TIMEOUT
+        // Hostile rejection with throwing .message getter never rejects run()
+        const hostileErr = {};
+        Object.defineProperty(hostileErr, "message", {
+          get() {
+            throw new Error("boom getter");
+          },
+        });
+        const hostileRes = await makeRunner(
+          {},
+          {
+            fetchImpl: async () => {
+              throw hostileErr;
+            },
+          },
+        ).run(makeRequest());
+        assert.equal(hostileRes.ok, false);
+        assert.equal(hostileRes.code, "RUNNER_NETWORK_ERROR");
+
+        // Real loopback connection-refused network failure
+        const closedServer = http.createServer();
+        await new Promise((resolve) => closedServer.listen(0, "127.0.0.1", resolve));
+        const closedPort = closedServer.address().port;
+        await new Promise((resolve) => closedServer.close(resolve));
+        const realNetRes = await createHttpRunner(
+          {
+            type: "http",
+            endpoint: `http://127.0.0.1:${closedPort}`,
+            model: "m",
+            apiKeyEnv: "TEST_API_KEY",
+          },
+          { env: { TEST_API_KEY: apiKey } },
+        ).value.run(makeRequest());
+        assert.equal(realNetRes.ok, false);
+        assert.equal(realNetRes.code, "RUNNER_NETWORK_ERROR");
+
+        // Stalled body stream timeout -> RUNNER_TIMEOUT (real server + independent mock ReadableStream)
         mode = "stall-body";
         const stallRes = await makeRunner({ timeoutSeconds: 1 }).run(makeRequest());
         assert.equal(stallRes.ok, false);
         assert.equal(stallRes.code, "RUNNER_TIMEOUT");
+
+        const independentStallRes = await makeRunner(
+          { timeoutSeconds: 1 },
+          {
+            fetchImpl: async () => ({
+              status: 200,
+              body: new ReadableStream({
+                start() {
+                  // Never enqueues or closes, ignoring AbortSignal
+                },
+              }),
+            }),
+          },
+        ).run(makeRequest());
+        assert.equal(independentStallRes.ok, false);
+        assert.equal(independentStallRes.code, "RUNNER_TIMEOUT");
 
         // Mid-flight AbortSignal (with earlier stopImmediatePropagation listener) -> RUNNER_ABORTED
         mode = "slow";
@@ -481,7 +571,7 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
     assert.equal(badStdin.status, 1);
     assert.match(badStdin.stderr, /not valid JSON/);
 
-    // HTTP failure through wrapper redacts API key in stderr (async spawn so loopback server serves request)
+    // HTTP failure through wrapper: spawn wrapper directly and verify raw stderr redaction, empty stdout, and exit code 1
     const secret = "WRAPPER_SECRET_TOKEN_XYZ";
     await withLoopbackServer(
       (_req, res) => {
@@ -489,11 +579,10 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
         res.end(`bad key ${secret}`);
       },
       async (endpoint) => {
-        const failRun = await createCommandRunner(
-          {
-            type: "command",
-            executable: process.execPath,
-            args: [
+        const directRun = await new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
               wrapperPath,
               "--endpoint",
               endpoint,
@@ -502,15 +591,30 @@ describe("OpenAI-compatible HTTP runner and reference command wrapper", () => {
               "--api-key-env",
               "WRAP_KEY",
             ],
-            secretEnvNames: ["WRAP_KEY"],
-          },
-          { env: { PATH: process.env.PATH ?? "", WRAP_KEY: secret } },
-        ).value.run(makeRequest());
-        assert.equal(failRun.ok, false);
-        assert.equal(failRun.code, "RUNNER_FAILED");
-        assert.match(failRun.message, /RUNNER_AUTH_ERROR/);
-        assert.equal(failRun.message.includes(secret), false);
-        assert.equal(failRun.message.includes("[REDACTED]"), true);
+            {
+              env: { PATH: process.env.PATH ?? "", WRAP_KEY: secret },
+              stdio: ["pipe", "pipe", "pipe"],
+            },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.setEncoding("utf8");
+          child.stderr.setEncoding("utf8");
+          child.stdout.on("data", (c) => {
+            stdout += c;
+          });
+          child.stderr.on("data", (c) => {
+            stderr += c;
+          });
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ code, stdout, stderr }));
+          child.stdin.end(JSON.stringify(makeRequest()), "utf8");
+        });
+        assert.equal(directRun.code, 1);
+        assert.equal(directRun.stdout, "");
+        assert.match(directRun.stderr, /RUNNER_AUTH_ERROR/);
+        assert.equal(directRun.stderr.includes(secret), false);
+        assert.equal(directRun.stderr.includes("[REDACTED]"), true);
       },
     );
   });

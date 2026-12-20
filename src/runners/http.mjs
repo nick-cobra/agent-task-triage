@@ -27,26 +27,56 @@ function classifyNon2xxStatus(status) {
   return "RUNNER_HTTP_ERROR";
 }
 
-async function readBoundedStream(body, maxBytes) {
+function safeErrorMessage(err, fallback) {
+  try {
+    return err && typeof err.message === "string" && err.message.length > 0
+      ? err.message
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function readBoundedStream(body, maxBytes, signal) {
   if (!body || typeof body.getReader !== "function") {
     return { truncated: false, text: "" };
   }
   const reader = body.getReader();
   const chunks = [];
   let totalBytes = 0;
+
+  let abortDisposable = null;
+  const abortPromise = new Promise((_, reject) => {
+    if (signal.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    abortDisposable = addAbortListener(signal, () => {
+      reject(new Error("aborted"));
+    });
+  });
+  // Prevent unhandled rejection if read completes before abort fires.
+  abortPromise.catch(() => {});
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), abortPromise]);
       if (done) break;
       const buf = value instanceof Uint8Array ? value : Buffer.from(value);
       totalBytes += buf.byteLength;
       if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {});
+        reader.cancel().catch(() => {});
         return { truncated: true, text: "" };
       }
       chunks.push(buf);
     }
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    throw err;
   } finally {
+    if (abortDisposable) {
+      abortDisposable[Symbol.dispose]();
+    }
     try {
       reader.releaseLock();
     } catch {
@@ -138,59 +168,61 @@ export function createHttpRunner(config, options) {
     const redact = (msg) => redactSecrets(msg, secretValues);
     const failRedacted = (code, msg) => fail(code, redact(msg));
 
-    const reqRes = validateChallengerRequest(request);
-    if (!reqRes.ok) {
-      return failRedacted(reqRes.code, reqRes.message);
-    }
-    const runOptsRes = validateRunOptions(runOptions);
-    if (!runOptsRes.ok) {
-      return failRedacted(runOptsRes.code, runOptsRes.message);
-    }
-    const { signal } = runOptsRes.value;
-    if (signal?.aborted) {
-      return failRedacted("RUNNER_ABORTED", "http runner aborted before start");
-    }
-
-    if (typeof apiKey !== "string" || apiKey.trim().length === 0) {
-      return failRedacted(
-        "MISSING_API_KEY",
-        `missing required API key environment variable "${runnerConfig.apiKeyEnv}"`,
-      );
-    }
-
-    const controller = new AbortController();
+    let timeoutTimer = null;
+    let abortDisposable = null;
     let timedOut = false;
     let externallyAborted = false;
-    let abortDisposable = null;
-
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, runnerConfig.timeoutSeconds * 1000);
-    timeoutTimer.unref?.();
-
-    if (signal) {
-      if (signal.aborted) {
-        externallyAborted = true;
-        controller.abort();
-      } else {
-        abortDisposable = addAbortListener(signal, () => {
-          externallyAborted = true;
-          controller.abort();
-        });
-      }
-    }
-
-    const payload = JSON.stringify({
-      model: runnerConfig.model,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: reqRes.value.instructions },
-        { role: "user", content: JSON.stringify(reqRes.value) },
-      ],
-    });
+    let signal = undefined;
 
     try {
+      const reqRes = validateChallengerRequest(request);
+      if (!reqRes.ok) {
+        return failRedacted(reqRes.code, reqRes.message);
+      }
+      const runOptsRes = validateRunOptions(runOptions);
+      if (!runOptsRes.ok) {
+        return failRedacted(runOptsRes.code, runOptsRes.message);
+      }
+      signal = runOptsRes.value.signal;
+      if (signal?.aborted) {
+        return failRedacted("RUNNER_ABORTED", "http runner aborted before start");
+      }
+
+      if (typeof apiKey !== "string" || apiKey.trim().length === 0) {
+        return failRedacted(
+          "MISSING_API_KEY",
+          `missing required API key environment variable "${runnerConfig.apiKeyEnv}"`,
+        );
+      }
+
+      const controller = new AbortController();
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, runnerConfig.timeoutSeconds * 1000);
+      timeoutTimer.unref?.();
+
+      if (signal) {
+        if (signal.aborted) {
+          externallyAborted = true;
+          controller.abort();
+        } else {
+          abortDisposable = addAbortListener(signal, () => {
+            externallyAborted = true;
+            controller.abort();
+          });
+        }
+      }
+
+      const payload = JSON.stringify({
+        model: runnerConfig.model,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: reqRes.value.instructions },
+          { role: "user", content: JSON.stringify(reqRes.value) },
+        ],
+      });
+
       const response = await fetchImpl(targetUrl, {
         method: "POST",
         redirect: "manual",
@@ -202,7 +234,14 @@ export function createHttpRunner(config, options) {
         signal: controller.signal,
       });
 
-      if (!response || typeof response !== "object" || typeof response.status !== "number") {
+      if (
+        !response ||
+        typeof response !== "object" ||
+        typeof response.status !== "number" ||
+        !Number.isInteger(response.status) ||
+        response.status < 0 ||
+        response.status > 999
+      ) {
         return failRedacted("RUNNER_NETWORK_ERROR", "invalid HTTP response object");
       }
 
@@ -210,7 +249,7 @@ export function createHttpRunner(config, options) {
         response.type === "opaqueredirect" ||
         (response.status >= 300 && response.status <= 399)
       ) {
-        await response.body?.cancel?.().catch(() => {});
+        response.body?.cancel?.().catch(() => {});
         return failRedacted(
           "RUNNER_REDIRECT_REFUSED",
           `HTTP redirects are not allowed (status ${response.status})`,
@@ -219,7 +258,11 @@ export function createHttpRunner(config, options) {
 
       if (response.status < 200 || response.status > 299) {
         const code = classifyNon2xxStatus(response.status);
-        const bodyRead = await readBoundedStream(response.body, maxResponseBytes);
+        const bodyRead = await readBoundedStream(
+          response.body,
+          maxResponseBytes,
+          controller.signal,
+        );
         if (bodyRead.truncated) {
           return failRedacted(
             code,
@@ -231,10 +274,14 @@ export function createHttpRunner(config, options) {
         const msg = excerpt
           ? `HTTP request failed with status ${response.status}: ${excerpt}`
           : `HTTP request failed with status ${response.status}`;
-        return fail(code, msg);
+        return failRedacted(code, msg);
       }
 
-      const bodyRead = await readBoundedStream(response.body, maxResponseBytes);
+      const bodyRead = await readBoundedStream(
+        response.body,
+        maxResponseBytes,
+        controller.signal,
+      );
       if (bodyRead.truncated) {
         return failRedacted(
           "RUNNER_OUTPUT_TOO_LARGE",
@@ -286,10 +333,12 @@ export function createHttpRunner(config, options) {
       if (externallyAborted || signal?.aborted) {
         return failRedacted("RUNNER_ABORTED", "http runner aborted");
       }
-      const detail = err && typeof err.message === "string" ? err.message : "network error";
+      const detail = safeErrorMessage(err, "network error");
       return failRedacted("RUNNER_NETWORK_ERROR", `HTTP request failed: ${detail}`);
     } finally {
-      clearTimeout(timeoutTimer);
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+      }
       if (abortDisposable) {
         abortDisposable[Symbol.dispose]();
       }
