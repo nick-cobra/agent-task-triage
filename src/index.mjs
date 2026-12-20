@@ -25,3 +25,11 @@ export {
   createSession,
   prepareReview,
 } from "./core/dialogue.mjs";
+
+export {
+  encodeSessionId,
+  readSession,
+  withSessionLock,
+  writeSession,
+  writeSessionReport,
+} from "./store.mjs";
