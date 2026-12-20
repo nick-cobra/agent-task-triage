@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -51,6 +51,47 @@ describe("package scaffold", () => {
     });
     assert.equal(emptyRun.status, 1);
     assert.match(emptyRun.stderr, /missing command or option/);
+  });
+
+  it("flushes stdout and stderr cleanly over pipes without calling process.exit", async () => {
+    const cliSource = readFileSync(new URL("../bin/agent-task-triage.mjs", import.meta.url), "utf8");
+    assert.equal(cliSource.includes("process.exit("), false, "CLI must set process.exitCode, not call process.exit()");
+
+    const runPiped = (args) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [binPath, ...args], {
+          cwd: fileURLToPath(rootDir),
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("error", reject);
+        child.on("close", (code) => {
+          resolve({ code, stdout, stderr });
+        });
+      });
+
+    const versionRes = await runPiped(["--version"]);
+    assert.equal(versionRes.code, 0);
+    assert.equal(versionRes.stdout, "0.0.0\n");
+    assert.equal(versionRes.stderr, "");
+
+    const helpRes = await runPiped(["--help"]);
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /Usage: agent-task-triage/);
+    assert.equal(helpRes.stderr, "");
+
+    const errRes = await runPiped(["--bad-flag"]);
+    assert.equal(errRes.code, 1);
+    assert.match(errRes.stderr, /unknown arguments: --bad-flag/);
   });
 
   it("records all 7 Cobra concepts and their dispositions in docs/source-inventory.md", () => {

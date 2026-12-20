@@ -13,14 +13,13 @@ const args = process.argv.slice(2);
 
 if (args.length === 1 && args[0] === "--version") {
   process.stdout.write(`${PACKAGE_VERSION}\n`);
-  process.exit(0);
-}
-
-if (args.length === 1 && args[0] === "--help") {
+  process.exitCode = 0;
+} else if (args.length === 1 && args[0] === "--help") {
   process.stdout.write(`${USAGE}\n`);
-  process.exit(0);
+  process.exitCode = 0;
+} else {
+  const detail =
+    args.length === 0 ? "missing command or option" : `unknown arguments: ${args.join(" ")}`;
+  process.stderr.write(`agent-task-triage: ${detail}\n${USAGE}\n`);
+  process.exitCode = 1;
 }
-
-const detail = args.length === 0 ? "missing command or option" : `unknown arguments: ${args.join(" ")}`;
-process.stderr.write(`agent-task-triage: ${detail}\n${USAGE}\n`);
-process.exit(1);
