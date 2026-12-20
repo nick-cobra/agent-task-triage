@@ -764,8 +764,11 @@ function cloneJsonNode(node, path, depth, visited) {
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
       const idx = Number(key);
-      if (Number.isInteger(idx) && idx >= 0 && idx < len && String(idx) === key) {
-        continue;
+      if (Number.isInteger(idx) && idx >= 0 && idx < 0xffffffff && String(idx) === key) {
+        if (idx < len) {
+          continue;
+        }
+        return fail("INVALID_TYPE", joinIndex(path, idx), "array index outside captured length");
       }
       const propPath = joinPath(path, key);
       const desc = Object.getOwnPropertyDescriptor(node, key);

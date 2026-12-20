@@ -469,6 +469,24 @@ describe("closed protocol schemas", () => {
       "INVALID_TYPE",
     );
 
+    // Array proxy reporting length 0 while exposing canonical index "2" -> INVALID_TYPE
+    const sparseTarget = [];
+    sparseTarget[2] = 1;
+    const inconsistentLenProxy = new Proxy(sparseTarget, {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === "length") {
+          return { value: 0, writable: true, enumerable: false, configurable: false };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    assert.equal(
+      validateChallengerRequest(
+        makeChallengerRequest({ responseSchema: { list: inconsistentLenProxy } }),
+      ).code,
+      "INVALID_TYPE",
+    );
+
     // JSON-parsed own "__proto__" becomes a safe own data property
     const parsedSchema = JSON.parse('{"__proto__":{"polluted":true},"type":"object"}');
     const protoRes = validateChallengerRequest(
