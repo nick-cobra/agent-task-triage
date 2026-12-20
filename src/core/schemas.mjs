@@ -5,6 +5,9 @@ export const MAX_RESPONSE_SCHEMA_DEPTH = 64;
 export const ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 export const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 
+const INTERNAL_ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
+const INTERNAL_SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
 const FINDING_SEVERITIES = new Set(["blocking", "advisory"]);
 const ANSWER_DISPOSITIONS = new Set(["accepted", "rejected", "human-decision"]);
@@ -270,7 +273,7 @@ function validateContextFile(input, path) {
   if (!shaField.ok) return shaField;
   const shaVal = validatePatternString(
     shaField.value,
-    SHA256_HEX_PATTERN,
+    INTERNAL_SHA256_HEX_PATTERN,
     "64-hex lowercase sha256",
     joinPath(path, "sha256"),
   );
@@ -374,7 +377,7 @@ function validateRunnerConfig(input, path) {
     if (!allowField.ok) return allowField;
     if (allowField.present) {
       const allowVal = validateArray(allowField.value, joinPath(path, "envAllowlist"), (v, p) =>
-        validatePatternString(v, ENV_VAR_NAME_PATTERN, "env var name", p),
+        validatePatternString(v, INTERNAL_ENV_VAR_NAME_PATTERN, "env var name", p),
       );
       if (!allowVal.ok) return allowVal;
       out.envAllowlist = allowVal.value;
@@ -386,7 +389,7 @@ function validateRunnerConfig(input, path) {
       const secretVal = validateArray(
         secretField.value,
         joinPath(path, "secretEnvNames"),
-        (v, p) => validatePatternString(v, ENV_VAR_NAME_PATTERN, "env var name", p),
+        (v, p) => validatePatternString(v, INTERNAL_ENV_VAR_NAME_PATTERN, "env var name", p),
       );
       if (!secretVal.ok) return secretVal;
       out.secretEnvNames = secretVal.value;
@@ -427,7 +430,7 @@ function validateRunnerConfig(input, path) {
   if (!apiKeyField.ok) return apiKeyField;
   const apiKeyVal = validatePatternString(
     apiKeyField.value,
-    ENV_VAR_NAME_PATTERN,
+    INTERNAL_ENV_VAR_NAME_PATTERN,
     "env var name",
     joinPath(path, "apiKeyEnv"),
   );
@@ -736,6 +739,24 @@ function cloneJsonNode(node, path, depth, visited) {
       if (!res.ok) return res;
       out[i] = res.value;
     }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const idx = Number(key);
+      if (Number.isInteger(idx) && idx >= 0 && idx < node.length && String(idx) === key) {
+        continue;
+      }
+      const propPath = joinPath(path, key);
+      const desc = Object.getOwnPropertyDescriptor(node, key);
+      if (!desc || !desc.enumerable) {
+        continue;
+      }
+      if (!Object.hasOwn(desc, "value")) {
+        return fail("INVALID_TYPE", propPath, "accessor properties are not allowed");
+      }
+      const res = cloneJsonNode(desc.value, propPath, depth + 1, visited);
+      if (!res.ok) return res;
+    }
     return ok(out);
   }
   if (isPlainObject(node)) {
@@ -913,7 +934,7 @@ function validateRunnerBindingInternal(input, path) {
   if (!digestField.ok) return digestField;
   const digestVal = validatePatternString(
     digestField.value,
-    SHA256_HEX_PATTERN,
+    INTERNAL_SHA256_HEX_PATTERN,
     "64-hex lowercase sha256",
     joinPath(path, "identityDigest"),
   );
@@ -1099,9 +1120,8 @@ function validateSessionInternal(input, path) {
 function runSafely(validator, input, rootPath) {
   try {
     return validator(input, rootPath);
-  } catch (err) {
-    const detail = err && typeof err.message === "string" ? err.message : "unexpected input error";
-    return fail("INVALID_TYPE", rootPath, detail);
+  } catch {
+    return fail("INVALID_TYPE", rootPath, "unexpected input error");
   }
 }
 

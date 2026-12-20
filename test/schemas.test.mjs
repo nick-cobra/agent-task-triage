@@ -303,15 +303,34 @@ describe("closed protocol schemas", () => {
       frozenSession.rounds[0].taskSnapshot.contextFiles,
     );
 
-    const mutableReq = makeChallengerRequest();
+    const mutableReq = makeChallengerRequest({
+      responseSchema: {
+        type: "object",
+        required: ["summary"],
+        properties: {
+          summary: { type: "string" },
+        },
+        anyOf: [{ type: "object", items: ["a", { nested: [1, 2] }] }],
+      },
+    });
     const reqRes = validateChallengerRequest(mutableReq);
     assert.equal(reqRes.ok, true);
     mutableReq.policyRules.push("mutated");
     mutableReq.task.contextFiles[0].content = "mutated";
     mutableReq.responseSchema.properties.summary.type = "number";
+    mutableReq.responseSchema.required.push("extra");
+    mutableReq.responseSchema.anyOf[0].items[1].nested.push(3);
     assert.deepEqual(reqRes.value.policyRules, ["Require decisive tests"]);
     assert.equal(reqRes.value.task.contextFiles[0].content, "spec body");
     assert.equal(reqRes.value.responseSchema.properties.summary.type, "string");
+    assert.deepEqual(reqRes.value.responseSchema.required, ["summary"]);
+    assert.deepEqual(reqRes.value.responseSchema.anyOf[0].items[1].nested, [1, 2]);
+
+    // Mutating output does not leak back into input
+    reqRes.value.responseSchema.required.push("output-only");
+    reqRes.value.responseSchema.anyOf[0].items[1].nested[0] = 99;
+    assert.deepEqual(mutableReq.responseSchema.required, ["summary", "extra"]);
+    assert.equal(mutableReq.responseSchema.anyOf[0].items[1].nested[0], 1);
   });
 
   it("enforces responseSchema JSON-compatibility, repeated-reference ban, depth cap, and safe __proto__ copy", () => {
@@ -387,6 +406,37 @@ describe("closed protocol schemas", () => {
     );
     assert.equal(badDepthRes.ok, false);
     assert.equal(badDepthRes.code, "INVALID_VALUE");
+
+    // Array with extra enumerable properties (undefined, accessor, repeated ref)
+    const arrWithUndef = [1];
+    arrWithUndef.extra = undefined;
+    assert.equal(
+      validateChallengerRequest(makeChallengerRequest({ responseSchema: { list: arrWithUndef } })).code,
+      "INVALID_TYPE",
+    );
+
+    const arrWithAccessor = [1];
+    let arrGetterCalled = false;
+    Object.defineProperty(arrWithAccessor, "extra", {
+      enumerable: true,
+      get() {
+        arrGetterCalled = true;
+        return "x";
+      },
+    });
+    assert.equal(
+      validateChallengerRequest(makeChallengerRequest({ responseSchema: { list: arrWithAccessor } })).code,
+      "INVALID_TYPE",
+    );
+    assert.equal(arrGetterCalled, false);
+
+    const repeatedOnArr = { k: 1 };
+    const arrWithRepeated = [repeatedOnArr];
+    arrWithRepeated.extra = repeatedOnArr;
+    assert.equal(
+      validateChallengerRequest(makeChallengerRequest({ responseSchema: { list: arrWithRepeated } })).code,
+      "INVALID_VALUE",
+    );
 
     // JSON-parsed own "__proto__" becomes a safe own data property
     const parsedSchema = JSON.parse('{"__proto__":{"polluted":true},"type":"object"}');
@@ -483,6 +533,53 @@ describe("closed protocol schemas", () => {
     const closedProtoRes = validateFinding(closedProto);
     assert.equal(closedProtoRes.ok, false);
     assert.equal(closedProtoRes.code, "UNKNOWN_PROPERTY");
+
+    // Proxy throwing an error object whose .message getter also throws -> INVALID_TYPE without throwing
+    const hostileError = {};
+    Object.defineProperty(hostileError, "message", {
+      get() {
+        throw new Error("hostile message getter");
+      },
+    });
+    const hostileProxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw hostileError;
+        },
+      },
+    );
+    const proxyRes = validateTaskSnapshot(hostileProxy);
+    assert.equal(proxyRes.ok, false);
+    assert.equal(proxyRes.code, "INVALID_TYPE");
+
+    // Mutating exported RegExp instances cannot disable validation
+    const origEnvSource = ENV_VAR_NAME_PATTERN.source;
+    const origShaSource = SHA256_HEX_PATTERN.source;
+    try {
+      ENV_VAR_NAME_PATTERN.compile(".*");
+      SHA256_HEX_PATTERN.compile(".*");
+      assert.equal(
+        validatePolicy(
+          makeHttpPolicy({
+            runner: {
+              type: "http",
+              endpoint: "https://api.example.com",
+              model: "m",
+              apiKeyEnv: "bad-env-name",
+            },
+          }),
+        ).code,
+        "INVALID_VALUE",
+      );
+      assert.equal(
+        validateRunnerBinding(makeRunnerBinding({ identityDigest: "not-a-sha" })).code,
+        "INVALID_VALUE",
+      );
+    } finally {
+      ENV_VAR_NAME_PATTERN.compile(origEnvSource);
+      SHA256_HEX_PATTERN.compile(origShaSource);
+    }
   });
 
   it("enforces deterministic precedence and overlap rules", () => {
