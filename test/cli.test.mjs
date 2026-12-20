@@ -806,6 +806,9 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(ctxNoTask.exitCode, 1);
       assert.equal(ctxNoTask.error.code, "INVALID_VALUE");
 
+      const s1SessionPath = path.join(stateDir, "sessions", encodeSessionId("s1").value, "session.json");
+      const s1BeforeBytes = await readFile(s1SessionPath, "utf8");
+
       await writeFile(
         path.join(tmp, "ans-f1.json"),
         JSON.stringify([
@@ -813,28 +816,31 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
         ]),
         "utf8",
       );
-      const newBlockerRunner = makeStubRunner(policy, async () => ({
-        ok: true,
-        value: {
-          version: 1,
-          summary: "Unrelated new blocker",
-          findings: [
-            { id: "F2", severity: "blocking", quote: "Body text.", evidence: "e", consequence: "c" },
-          ],
-          resolutions: [{ findingId: "F1", status: "resolved", note: "ok" }],
-        },
-      }));
+      let newBlockerCalls = 0;
+      const newBlockerRunner = makeStubRunner(policy, async () => {
+        newBlockerCalls += 1;
+        return {
+          ok: true,
+          value: {
+            version: 1,
+            summary: "Unrelated new blocker",
+            findings: [
+              { id: "F2", severity: "blocking", quote: "Body text.", evidence: "e", consequence: "c" },
+            ],
+            resolutions: [{ findingId: "F1", status: "resolved", note: "ok" }],
+          },
+        };
+      });
       const disallowed = await runCli(
         ["respond", "--session", "s1", "--answers", "ans-f1.json", "--policy", "policy.json"],
         { cwd: tmp, stdout: makeCapture().stdout, stderr: makeCapture().stderr, runner: newBlockerRunner },
       );
       assert.equal(disallowed.exitCode, 1);
       assert.equal(disallowed.error.code, "DISALLOWED_NEW_BLOCKER");
-      assert.equal((await readSession({ stateDir, sessionId: "s1" })).value.rounds.length, 1);
+      assert.equal(newBlockerCalls, 1);
+      assert.equal(await readFile(s1SessionPath, "utf8"), s1BeforeBytes);
 
       // 3b. Malformed runner outputs on respond and restart -> exit 1, RUNNER_ERROR, 1 call, byte-identical session.json
-      const s1SessionPath = path.join(stateDir, "sessions", encodeSessionId("s1").value, "session.json");
-      const s1BeforeBytes = await readFile(s1SessionPath, "utf8");
       for (const badPayload of [{ ok: true }, "not-an-object", {}]) {
         let badCalls = 0;
         const badRunner = makeStubRunner(policy, async () => {
