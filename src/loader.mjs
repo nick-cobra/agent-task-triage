@@ -642,7 +642,7 @@ export async function loadTaskFile(taskPath, options) {
     }
 
     const sortedLexicalKeys = Array.from(uniqueByLexicalRel.keys()).sort(compareLex);
-    const loadedByCanonical = new Map();
+    const contextFiles = [];
     let totalContextBytes = 0;
 
     for (let i = 0; i < sortedLexicalKeys.length; i += 1) {
@@ -676,17 +676,6 @@ export async function loadTaskFile(taskPath, options) {
         );
       }
 
-      const canonicalRel = toPosixRelative(rootReal, ctxReal);
-      if (canonicalRel === "task") {
-        return fail(
-          "INVALID_VALUE",
-          'context path "task" is reserved for task citations',
-        );
-      }
-      if (loadedByCanonical.has(canonicalRel)) {
-        continue;
-      }
-
       const ctxRead = await readBoundedUtf8File(resolvedCtx, maxContextFileBytes);
       if (!ctxRead.ok) return ctxRead;
 
@@ -699,16 +688,12 @@ export async function loadTaskFile(taskPath, options) {
       }
 
       const sha256 = createHash("sha256").update(ctxRead.value.bytes).digest("hex");
-      loadedByCanonical.set(canonicalRel, {
-        path: canonicalRel,
+      contextFiles.push({
+        path: key,
         sha256,
         content: ctxRead.value.text,
       });
     }
-
-    const contextFiles = Array.from(loadedByCanonical.keys())
-      .sort(compareLex)
-      .map((k) => loadedByCanonical.get(k));
 
     const revision =
       explicitRevision !== undefined

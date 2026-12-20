@@ -111,6 +111,18 @@ describe("local task, context, policy, and answers loader", () => {
       assert.equal(stemRes.value.title, "no-heading");
       assert.equal(stemRes.value.body, "Just a body.");
 
+      // In-root symlinked directory preserves lexical rootDir-relative POSIX path
+      await symlink(path.join(repo, "docs"), path.join(repo, "alias"));
+      const aliasCtxRes = await loadTaskFile("tasks/no-heading.md", {
+        cwd: repo,
+        contextPaths: ["alias/a.txt"],
+      });
+      assert.equal(aliasCtxRes.ok, true);
+      assert.deepEqual(
+        aliasCtxRes.value.contextFiles.map((f) => f.path),
+        ["alias/a.txt"],
+      );
+
       // Empty / whitespace-only Markdown -> INVALID_VALUE
       await writeFile(path.join(repo, "tasks", "blank.md"), "   \n\t  \n", "utf8");
       const blankMd = await loadTaskFile("tasks/blank.md", { cwd: repo });
@@ -352,6 +364,23 @@ describe("local task, context, policy, and answers loader", () => {
       assert.equal(existStateCtx.ok, false);
       assert.equal(existStateCtx.code, "STATE_DIR_EXCLUDED");
 
+      // In-root symlinked directory resolving into existing stateDir -> STATE_DIR_EXCLUDED (exercises stateDirReal)
+      await symlink(path.join(repo, ".state"), path.join(repo, "state-alias"));
+      const realStateTask = await loadTaskFile("state-alias/session.json", {
+        cwd: repo,
+        stateDir: ".state",
+      });
+      assert.equal(realStateTask.ok, false);
+      assert.equal(realStateTask.code, "STATE_DIR_EXCLUDED");
+
+      const realStateCtx = await loadTaskFile("ok.md", {
+        cwd: repo,
+        stateDir: ".state",
+        contextPaths: ["state-alias/session.json"],
+      });
+      assert.equal(realStateCtx.ok, false);
+      assert.equal(realStateCtx.code, "STATE_DIR_EXCLUDED");
+
       // Invalid UTF-8 -> INVALID_VALUE
       const badUtf8 = await loadTaskFile("bad-utf8.md", { cwd: repo });
       assert.equal(badUtf8.ok, false);
@@ -365,10 +394,10 @@ describe("local task, context, policy, and answers loader", () => {
       await writeFile(path.join(tmp, "c1.txt"), "123456", "utf8");
       await writeFile(path.join(tmp, "c2.txt"), "abcdef", "utf8");
 
-      // null options and null option fields are treated as absent
+      // null options and null option fields are treated as absent (tmp is outside process.cwd() -> exact PATH_OUTSIDE_ROOT)
       const nullOpts = await loadTaskFile(path.join(tmp, "t.md"), null);
-      assert.equal(nullOpts.ok, false); // outside process.cwd() or inside depending on tmp, just ensure not INVALID_TYPE
-      assert.notEqual(nullOpts.code, "INVALID_TYPE");
+      assert.equal(nullOpts.ok, false);
+      assert.equal(nullOpts.code, "PATH_OUTSIDE_ROOT");
 
       const nullFields = await loadTaskFile("t.md", {
         cwd: tmp,
@@ -436,8 +465,20 @@ describe("local task, context, policy, and answers loader", () => {
       assert.equal((await loadTaskFile(123, { cwd: tmp })).code, "INVALID_TYPE");
       assert.equal((await loadTaskFile("   ", { cwd: tmp })).code, "INVALID_VALUE");
       assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxTaskBytes: 0 })).code, "INVALID_VALUE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxTaskBytes: 67108865 })).code, "INVALID_VALUE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxTaskBytes: 1.5 })).code, "INVALID_VALUE");
       assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxTaskBytes: "10" })).code, "INVALID_TYPE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxContextFileBytes: 67108865 })).code, "INVALID_VALUE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxTotalContextBytes: 67108865 })).code, "INVALID_VALUE");
       assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxContextFiles: -1 })).code, "INVALID_VALUE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxContextFiles: 1025 })).code, "INVALID_VALUE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, maxContextFiles: 1.5 })).code, "INVALID_VALUE");
+      assert.equal((await loadTaskFile("t.md", { cwd: 123 })).code, "INVALID_TYPE");
+      assert.equal((await loadTaskFile("t.md", { cwd: "   " })).code, "INVALID_VALUE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, rootDir: 123 })).code, "INVALID_TYPE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, rootDir: "   " })).code, "INVALID_VALUE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, stateDir: 123 })).code, "INVALID_TYPE");
+      assert.equal((await loadTaskFile("t.md", { cwd: tmp, stateDir: "   " })).code, "INVALID_VALUE");
       assert.equal((await loadTaskFile("t.md", { cwd: tmp, contextPaths: "c1.txt" })).code, "INVALID_TYPE");
       assert.equal((await loadTaskFile("t.md", { cwd: tmp, contextPaths: [""] })).code, "INVALID_VALUE");
     });
@@ -485,20 +526,28 @@ describe("local task, context, policy, and answers loader", () => {
         "utf8",
       );
 
-      // Both command and http policies load cleanly without constructing any runner
+      // Both command and http policies load cleanly without constructing any runner (including null options)
       const cmdRes = await loadPolicyFile("policy-cmd.json", { cwd: tmp });
       assert.equal(cmdRes.ok, true);
       assert.equal(cmdRes.value.runner.type, "command");
+
+      const cmdNullOpts = await loadPolicyFile(cmdPolicyPath, null);
+      assert.equal(cmdNullOpts.ok, true);
+      assert.equal(cmdNullOpts.value.runner.type, "command");
 
       const httpRes = await loadPolicyFile("policy-http.json", { cwd: tmp });
       assert.equal(httpRes.ok, true);
       assert.equal(httpRes.value.runner.type, "http");
 
-      // Answers load and validate
+      // Answers load and validate (including null options)
       const ansRes = await loadAnswersFile("answers.json", { cwd: tmp });
       assert.equal(ansRes.ok, true);
       assert.equal(ansRes.value.length, 1);
       assert.equal(ansRes.value[0].findingId, "F1");
+
+      const ansNullOpts = await loadAnswersFile(answersPath, null);
+      assert.equal(ansNullOpts.ok, true);
+      assert.equal(ansNullOpts.value.length, 1);
 
       // Symlinks refused in both loadPolicyFile and loadAnswersFile
       await symlink(cmdPolicyPath, path.join(tmp, "policy-link.json"));
@@ -535,7 +584,15 @@ describe("local task, context, policy, and answers loader", () => {
       assert.equal((await loadPolicyFile("policy-cmd.json", { cwd: tmp, extra: 1 })).code, "UNKNOWN_PROPERTY");
       assert.equal((await loadAnswersFile("answers.json", { cwd: tmp, extra: 1 })).code, "UNKNOWN_PROPERTY");
       assert.equal((await loadPolicyFile("policy-cmd.json", { cwd: tmp, maxBytes: 0 })).code, "INVALID_VALUE");
+      assert.equal((await loadPolicyFile("policy-cmd.json", { cwd: tmp, maxBytes: 67108865 })).code, "INVALID_VALUE");
+      assert.equal((await loadPolicyFile("policy-cmd.json", { cwd: tmp, maxBytes: 1.5 })).code, "INVALID_VALUE");
+      assert.equal((await loadPolicyFile("policy-cmd.json", { cwd: 123 })).code, "INVALID_TYPE");
+      assert.equal((await loadPolicyFile("policy-cmd.json", { cwd: "   " })).code, "INVALID_VALUE");
       assert.equal((await loadAnswersFile("answers.json", { cwd: tmp, maxBytes: 0 })).code, "INVALID_VALUE");
+      assert.equal((await loadAnswersFile("answers.json", { cwd: tmp, maxBytes: 67108865 })).code, "INVALID_VALUE");
+      assert.equal((await loadAnswersFile("answers.json", { cwd: tmp, maxBytes: 1.5 })).code, "INVALID_VALUE");
+      assert.equal((await loadAnswersFile("answers.json", { cwd: 123 })).code, "INVALID_TYPE");
+      assert.equal((await loadAnswersFile("answers.json", { cwd: "   " })).code, "INVALID_VALUE");
     });
   });
 });
