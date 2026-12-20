@@ -122,7 +122,50 @@ function assertDeeplyFrozenTree(value, seen = new Set()) {
 }
 
 function stripComments(source) {
-  return source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " ");
+  let out = "";
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < len) {
+        const c = source[i];
+        out += c;
+        if (c === "\\" && i + 1 < len) {
+          out += source[i + 1];
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      out += " ";
+      i += 2;
+      while (i < len && source[i] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += " ";
+      i += 2;
+      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 function findCorePurityViolations(source) {
@@ -147,8 +190,10 @@ function findCorePurityViolations(source) {
   for (const forbidden of [
     /\bfetch\b/,
     /\bprocess\b/,
-    /\bDate\s*\.\s*now\b/,
-    /\bMath\s*\.\s*random\b/,
+    /\bDate\s*(?:\?\.\s*|\.\s*)now\b/,
+    /\bDate\s*(?:\?\.\s*)?\[\s*["'`]now["'`]\s*\]/,
+    /\bMath\s*(?:\?\.\s*|\.\s*)random\b/,
+    /\bMath\s*(?:\?\.\s*)?\[\s*["'`]random["'`]\s*\]/,
   ]) {
     if (forbidden.test(cleaned)) {
       violations.push(`forbidden reference ${forbidden}`);
@@ -159,17 +204,25 @@ function findCorePurityViolations(source) {
 
 describe("pure readiness dialogue core", () => {
   it("enforces static core purity across all src/core/*.mjs modules and deterministic outputs", () => {
-    // Regression checks proving prohibited imports fail the scanner
+    // Regression checks proving prohibited imports and forbidden APIs fail the scanner
     assert.equal(findCorePurityViolations('import "node:fs";').length > 0, true);
     assert.equal(findCorePurityViolations('import fs from "node:fs";').length > 0, true);
     assert.equal(findCorePurityViolations("import{readFileSync}from'node:fs';").length > 0, true);
     assert.equal(findCorePurityViolations('const x = 1; import "node:fs";').length > 0, true);
     assert.equal(findCorePurityViolations('const x = 1; import{a}from"pkg";').length > 0, true);
+    assert.equal(
+      findCorePurityViolations("const url = 'https://x'; import fs from 'node:fs';").length > 0,
+      true,
+    );
     assert.equal(findCorePurityViolations('import pkg from "some-pkg";').length > 0, true);
     assert.equal(findCorePurityViolations('export { x } from "node:path";').length > 0, true);
     assert.equal(findCorePurityViolations('await import("./x.mjs");').length > 0, true);
     assert.equal(findCorePurityViolations('await import/*comment*/("node:fs");').length > 0, true);
     assert.equal(findCorePurityViolations('await import // comment\n ("node:fs");').length > 0, true);
+    assert.equal(findCorePurityViolations("Date['now']()").length > 0, true);
+    assert.equal(findCorePurityViolations("Date?.now()").length > 0, true);
+    assert.equal(findCorePurityViolations("Math?.random()").length > 0, true);
+    assert.equal(findCorePurityViolations('Math["random"]()').length > 0, true);
     assert.equal(findCorePurityViolations('import { x } from "./schemas.mjs";').length, 0);
 
     const coreDirUrl = new URL("../src/core/", import.meta.url);
