@@ -31,6 +31,13 @@ export function checkUnknownKeys(obj, allowedKeys, context) {
       return fail("UNKNOWN_PROPERTY", `${context}.${key}: unknown property "${key}"`);
     }
   }
+  const symbols = Object.getOwnPropertySymbols(obj);
+  for (let i = 0; i < symbols.length; i += 1) {
+    const sym = symbols[i];
+    if (Object.prototype.propertyIsEnumerable.call(obj, sym)) {
+      return fail("UNKNOWN_PROPERTY", `${context}[${String(sym)}]: unknown symbol property`);
+    }
+  }
   return null;
 }
 
@@ -54,6 +61,10 @@ export function validateRunOptions(runOptions) {
   return ok({ signal: undefined });
 }
 
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function redactSecrets(text, secretValues) {
   if (typeof text !== "string") {
     return "";
@@ -65,11 +76,11 @@ export function redactSecrets(text, secretValues) {
     new Set(secretValues.filter((v) => typeof v === "string" && v.length > 0)),
   ).sort((a, b) => b.length - a.length);
 
-  let out = text;
-  for (let i = 0; i < unique.length; i += 1) {
-    out = out.split(unique[i]).join("[REDACTED]");
+  if (unique.length === 0) {
+    return text;
   }
-  return out;
+  const pattern = new RegExp(unique.map(escapeRegExp).join("|"), "g");
+  return text.replace(pattern, "[REDACTED]");
 }
 
 export function truncateExcerpt(text, maxChars = MAX_ERROR_EXCERPT_CHARS) {

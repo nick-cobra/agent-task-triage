@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +13,9 @@ import {
   redactSecrets,
   validateRunnerBinding,
 } from "../src/index.mjs";
+
+const PINNED_CMD_DIGEST = "cdee10be82424de79a6307ec72369d0912931f22c1fbeae0b3ba8ebdfa813e2f";
+const PINNED_HTTP_DIGEST = "449d0b7ea0e624587d2b5bac55802753e2ce1cd55e71b45ee9cb999d04e1f7a8";
 
 function makeRequest() {
   return {
@@ -35,15 +37,6 @@ function makeRequest() {
   };
 }
 
-function makeValidResponse(summary = "ok") {
-  return {
-    version: 1,
-    summary,
-    findings: [],
-    resolutions: [],
-  };
-}
-
 async function withTempDir(fn) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "agent-task-triage-cmd-"));
   try {
@@ -54,7 +47,7 @@ async function withTempDir(fn) {
 }
 
 describe("shared runner helpers and external-command runner", () => {
-  it("computes deterministic runner bindings with pinned SHA-256 digests and redacts secrets longest-first", () => {
+  it("computes deterministic runner bindings with pinned SHA-256 digests, secret-value independence, and single-pass redaction", () => {
     assert.equal(DEFAULT_MAX_OUTPUT_BYTES, 1048576);
     assert.equal(DEFAULT_KILL_GRACE_MS, 1000);
     assert.equal(MAX_ERROR_EXCERPT_CHARS, 512);
@@ -66,14 +59,6 @@ describe("shared runner helpers and external-command runner", () => {
       envAllowlist: ["B_VAR", "A_VAR"],
       secretEnvNames: ["Z_KEY", "A_KEY"],
     };
-    const expectedCmdCanonical = JSON.stringify({
-      type: "command",
-      executable: "node",
-      args: ["runner.mjs"],
-      envAllowlist: ["A_VAR", "B_VAR"],
-      secretEnvNames: ["A_KEY", "Z_KEY"],
-    });
-    const expectedCmdDigest = createHash("sha256").update(expectedCmdCanonical, "utf8").digest("hex");
 
     const b1 = computeRunnerBinding(cmdCfg);
     const b2 = computeRunnerBinding({
@@ -84,8 +69,20 @@ describe("shared runner helpers and external-command runner", () => {
     assert.equal(b1.ok, true);
     assert.deepEqual(b1, b2);
     assert.equal(b1.value.type, "command");
-    assert.equal(b1.value.identityDigest, expectedCmdDigest);
+    assert.equal(b1.value.identityDigest, PINNED_CMD_DIGEST);
     assert.equal(validateRunnerBinding(b1.value).ok, true);
+
+    // Changing secret environment values does not alter runner binding
+    const rEnvA = createCommandRunner(cmdCfg, {
+      env: { PATH: "", A_KEY: "secret-alpha", Z_KEY: "secret-one" },
+    });
+    const rEnvB = createCommandRunner(cmdCfg, {
+      env: { PATH: "", A_KEY: "secret-beta", Z_KEY: "secret-two" },
+    });
+    assert.equal(rEnvA.ok, true);
+    assert.equal(rEnvB.ok, true);
+    assert.deepEqual(rEnvA.value.binding, rEnvB.value.binding);
+    assert.equal(rEnvA.value.binding.identityDigest, PINNED_CMD_DIGEST);
 
     const httpCfg = {
       type: "http",
@@ -93,31 +90,26 @@ describe("shared runner helpers and external-command runner", () => {
       model: "gpt-4.1",
       apiKeyEnv: "OPENAI_API_KEY",
     };
-    const expectedHttpCanonical = JSON.stringify({
-      type: "http",
-      endpoint: "https://api.example.com",
-      model: "gpt-4.1",
-      apiKeyEnv: "OPENAI_API_KEY",
-    });
-    const expectedHttpDigest = createHash("sha256")
-      .update(expectedHttpCanonical, "utf8")
-      .digest("hex");
     const hb = computeRunnerBinding(httpCfg);
     assert.equal(hb.ok, true);
     assert.equal(hb.value.type, "http");
-    assert.equal(hb.value.identityDigest, expectedHttpDigest);
+    assert.equal(hb.value.identityDigest, PINNED_HTTP_DIGEST);
     assert.equal(validateRunnerBinding(hb.value).ok, true);
 
-    // redactSecrets longest-first and non-string handling
+    // redactSecrets: single-pass longest-first (never rewrites inserted [REDACTED] marker) and non-string handling
     assert.equal(redactSecrets(null, ["abc"]), "");
     assert.equal(redactSecrets(123, ["abc"]), "");
     assert.equal(
       redactSecrets("token=abc-12345 and short=abc", ["abc", "abc-12345", ""]),
       "token=[REDACTED] and short=[REDACTED]",
     );
+    assert.equal(
+      redactSecrets("longsecret and RED", ["longsecret", "RED"]),
+      "[REDACTED] and [REDACTED]",
+    );
   });
 
-  it("validates runner config, factory options, and runOptions strictly", async () => {
+  it("validates runner config, factory options, symbol keys, cwd, and runOptions strictly", async () => {
     assert.equal(
       createCommandRunner({
         type: "http",
@@ -131,10 +123,12 @@ describe("shared runner helpers and external-command runner", () => {
     const validCfg = { type: "command", executable: process.execPath, args: ["-e", ""] };
     assert.equal(createCommandRunner(validCfg, "bad").code, "INVALID_TYPE");
     assert.equal(createCommandRunner(validCfg, { timeoutMs: 5 }).code, "UNKNOWN_PROPERTY");
+    assert.equal(createCommandRunner(validCfg, { [Symbol("extra")]: 1 }).code, "UNKNOWN_PROPERTY");
     assert.equal(createCommandRunner(validCfg, { env: [] }).code, "INVALID_TYPE");
     assert.equal(createCommandRunner(validCfg, { maxOutputBytes: 0 }).code, "INVALID_VALUE");
     assert.equal(createCommandRunner(validCfg, { killGraceMs: 0 }).code, "INVALID_VALUE");
-    assert.equal(createCommandRunner(validCfg, { cwd: "  " }).code, "INVALID_VALUE");
+    assert.equal(createCommandRunner(validCfg, { cwd: "" }).code, "INVALID_VALUE");
+    assert.equal(createCommandRunner(validCfg, { cwd: " " }).ok, true);
 
     const runnerRes = createCommandRunner(validCfg, null);
     assert.equal(runnerRes.ok, true);
@@ -142,10 +136,23 @@ describe("shared runner helpers and external-command runner", () => {
 
     assert.equal((await runner.run(makeRequest(), "bad")).code, "INVALID_TYPE");
     assert.equal((await runner.run(makeRequest(), { extra: true })).code, "UNKNOWN_PROPERTY");
+    assert.equal((await runner.run(makeRequest(), { [Symbol("extra")]: 1 })).code, "UNKNOWN_PROPERTY");
     assert.equal((await runner.run(makeRequest(), { signal: { aborted: false } })).code, "INVALID_TYPE");
+
+    // Unknown runOptions key matching a secret value is redacted in error message
+    const secretVal = "secretKeyName123";
+    const secRunner = createCommandRunner(
+      { ...validCfg, secretEnvNames: ["MY_SECRET"] },
+      { env: { PATH: "", MY_SECRET: secretVal } },
+    ).value;
+    const redErr = await secRunner.run(makeRequest(), { [secretVal]: true });
+    assert.equal(redErr.ok, false);
+    assert.equal(redErr.code, "UNKNOWN_PROPERTY");
+    assert.equal(redErr.message.includes(secretVal), false);
+    assert.equal(redErr.message.includes("[REDACTED]"), true);
   });
 
-  it("executes happy-path round-trip, enforces envAllowlist isolation, and redacts secrets across truncation boundaries", async () => {
+  it("executes happy-path round-trip, enforces strict env isolation, and redacts repeated secrets across truncation boundaries", async () => {
     await withTempDir(async (tmp) => {
       const okStub = path.join(tmp, "ok-stub.cjs");
       await writeFile(
@@ -158,6 +165,7 @@ describe("shared runner helpers and external-command runner", () => {
           const req = JSON.parse(input);
           const envCheck = {
             unrelated: process.env.UNRELATED_SECRET ?? null,
+            v8cov: process.env.NODE_V8_COVERAGE ?? null,
             allowed: process.env.ALLOWED_VAR ?? null,
             secret: process.env.MY_SECRET ?? null,
           };
@@ -184,6 +192,7 @@ describe("shared runner helpers and external-command runner", () => {
           env: {
             PATH: process.env.PATH ?? "",
             UNRELATED_SECRET: "must-not-leak",
+            NODE_V8_COVERAGE: "/tmp/should-not-propagate",
             ALLOWED_VAR: "visible-value",
             MY_SECRET: "super-secret-token-999",
           },
@@ -197,18 +206,20 @@ describe("shared runner helpers and external-command runner", () => {
       assert.equal(parsedSummary.round, 1);
       assert.deepEqual(parsedSummary.envCheck, {
         unrelated: null,
+        v8cov: null,
         allowed: "visible-value",
         secret: "super-secret-token-999",
       });
 
-      // Secret redaction across 512-char truncation boundary
+      // Multiple secret occurrences inside retained excerpt AND one straddling the 512-char boundary
       const secret = "TOP_SECRET_VALUE_1234567890";
       const leakStub = path.join(tmp, "leak-stub.cjs");
       await writeFile(
         leakStub,
         `
-        const pad = "x".repeat(500);
-        process.stderr.write(pad + process.env.MY_SECRET + " tail " + process.env.MY_SECRET);
+        const s = process.env.MY_SECRET;
+        const msg = "first=" + s + " second=" + s + " " + "x".repeat(470) + s + " tail";
+        process.stderr.write(msg);
         process.exitCode = 2;
         `,
         "utf8",
@@ -227,23 +238,23 @@ describe("shared runner helpers and external-command runner", () => {
       assert.equal(leakRes.code, "RUNNER_FAILED");
       assert.equal(leakRes.message.includes(secret), false);
       assert.equal(leakRes.message.includes("TOP_SECRET_VALUE"), false);
-      assert.equal(leakRes.message.includes("[REDACTED]"), true);
-      // Excerpt after "command failed with exit code 2: " is at most 512 chars
       const excerpt = leakRes.message.replace(/^command failed with exit code 2: /, "");
       assert.equal(excerpt.length <= MAX_ERROR_EXCERPT_CHARS, true);
+      assert.equal(excerpt.startsWith("first=[REDACTED] second=[REDACTED] "), true);
     });
   });
 
   it("enforces preflight MISSING_SECRET_ENV, error classification, zero retries, timeout SIGKILL escalation, and AbortSignal", async () => {
     await withTempDir(async (tmp) => {
       const counterFile = path.join(tmp, "count.txt");
-      const markerFile = path.join(tmp, "spawned.txt");
+      const preflightMarker = path.join(tmp, "preflight-spawned.txt");
+      const preAbortMarker = path.join(tmp, "preabort-spawned.txt");
 
       // Preflight MISSING_SECRET_ENV does not spawn child
       const preflightStub = path.join(tmp, "preflight.cjs");
       await writeFile(
         preflightStub,
-        `require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, "ran");`,
+        `require("node:fs").writeFileSync(${JSON.stringify(preflightMarker)}, "ran");`,
         "utf8",
       );
       const missingSecretRunner = createCommandRunner(
@@ -259,7 +270,7 @@ describe("shared runner helpers and external-command runner", () => {
       assert.equal(missingRes.ok, false);
       assert.equal(missingRes.code, "MISSING_SECRET_ENV");
       assert.equal(missingRes.message.includes("MISSING_KEY"), true);
-      await assert.rejects(() => readFile(markerFile), { code: "ENOENT" });
+      await assert.rejects(() => readFile(preflightMarker), { code: "ENOENT" });
 
       // Non-zero exit with zero retries
       const failStub = path.join(tmp, "fail.cjs");
@@ -338,21 +349,31 @@ describe("shared runner helpers and external-command runner", () => {
       assert.equal(spawnErrRes.ok, false);
       assert.equal(spawnErrRes.code, "RUNNER_SPAWN_ERROR");
 
-      // Pre-aborted signal -> RUNNER_ABORTED
+      // Pre-aborted signal does not spawn child (dedicated marker check)
+      const preAbortStub = path.join(tmp, "preabort.cjs");
+      await writeFile(
+        preAbortStub,
+        `require("node:fs").writeFileSync(${JSON.stringify(preAbortMarker)}, "ran");`,
+        "utf8",
+      );
       const preAbort = new AbortController();
       preAbort.abort();
       const preAbortRes = await createCommandRunner({
         type: "command",
         executable: process.execPath,
-        args: [preflightStub],
+        args: [preAbortStub],
       }).value.run(makeRequest(), { signal: preAbort.signal });
       assert.equal(preAbortRes.ok, false);
       assert.equal(preAbortRes.code, "RUNNER_ABORTED");
+      await assert.rejects(() => readFile(preAbortMarker), { code: "ENOENT" });
 
-      // Mid-flight AbortSignal -> RUNNER_ABORTED
+      // Mid-flight AbortSignal works even if an earlier listener calls stopImmediatePropagation()
       const slowStub = path.join(tmp, "slow.cjs");
       await writeFile(slowStub, `setTimeout(() => {}, 30000);`, "utf8");
       const midAbort = new AbortController();
+      midAbort.signal.addEventListener("abort", (ev) => {
+        ev.stopImmediatePropagation();
+      });
       setTimeout(() => midAbort.abort(), 100);
       const midAbortRes = await createCommandRunner(
         { type: "command", executable: process.execPath, args: [slowStub], timeoutSeconds: 10 },
@@ -361,22 +382,29 @@ describe("shared runner helpers and external-command runner", () => {
       assert.equal(midAbortRes.ok, false);
       assert.equal(midAbortRes.code, "RUNNER_ABORTED");
 
-      // Timeout with SIGTERM-ignoring stub -> escalates to SIGKILL and resolves RUNNER_TIMEOUT
+      // Timeout with SIGTERM-ignoring stub: verify SIGTERM handler installed AND termination well under 30s sleep
+      const termReadyMarker = path.join(tmp, "sigterm-installed.txt");
       const ignoreTermStub = path.join(tmp, "ignore-term.cjs");
       await writeFile(
         ignoreTermStub,
         `
+        const fs = require("node:fs");
         process.on("SIGTERM", () => {});
+        fs.writeFileSync(${JSON.stringify(termReadyMarker)}, "ready");
         setTimeout(() => {}, 30000);
         `,
         "utf8",
       );
+      const startMs = Date.now();
       const timeoutRes = await createCommandRunner(
         { type: "command", executable: process.execPath, args: [ignoreTermStub], timeoutSeconds: 1 },
         { killGraceMs: 100 },
       ).value.run(makeRequest());
+      const elapsedMs = Date.now() - startMs;
       assert.equal(timeoutRes.ok, false);
       assert.equal(timeoutRes.code, "RUNNER_TIMEOUT");
+      assert.equal(await readFile(termReadyMarker, "utf8"), "ready");
+      assert.equal(elapsedMs < 5000, true, `expected SIGKILL escalation under 5000ms, took ${elapsedMs}ms`);
     });
   });
 });

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { addAbortListener } from "node:events";
 import {
   validateChallengerRequest,
   validateChallengerResponse,
@@ -93,7 +94,7 @@ export function createCommandRunner(config, options) {
       if (typeof options.cwd !== "string") {
         return fail("INVALID_TYPE", "options.cwd: expected non-empty string");
       }
-      if (options.cwd.trim().length === 0) {
+      if (options.cwd.length === 0) {
         return fail("INVALID_VALUE", "options.cwd: must be a non-empty string");
       }
       cwd = options.cwd;
@@ -107,47 +108,83 @@ export function createCommandRunner(config, options) {
   const binding = bindingRes.value;
 
   async function run(request, runOptions) {
-    const reqRes = validateChallengerRequest(request);
-    if (!reqRes.ok) {
-      return reqRes;
-    }
-    const runOptsRes = validateRunOptions(runOptions);
-    if (!runOptsRes.ok) {
-      return runOptsRes;
-    }
-    const { signal } = runOptsRes.value;
-    if (signal?.aborted) {
-      return fail("RUNNER_ABORTED", "command runner aborted before start");
-    }
-
+    // Snapshot all configured secret env values once upfront so every error path redacts them
+    // and childEnv receives the exact same snapshotted values.
     const secretNames = runnerConfig.secretEnvNames ?? [];
+    const secretEntries = new Map();
     const secretValues = [];
+    let missingSecretName = null;
     for (let i = 0; i < secretNames.length; i += 1) {
       const name = secretNames[i];
-      const val = env[name];
-      if (typeof val !== "string" || val.length === 0) {
-        return fail("MISSING_SECRET_ENV", `missing required secret environment variable "${name}"`);
+      let val;
+      try {
+        val = env[name];
+      } catch {
+        val = undefined;
       }
-      secretValues.push(val);
-    }
-
-    const childEnv = {};
-    if (typeof env.PATH === "string") {
-      childEnv.PATH = env.PATH;
-    }
-    const allowlist = runnerConfig.envAllowlist ?? [];
-    for (let i = 0; i < allowlist.length; i += 1) {
-      const name = allowlist[i];
-      if (typeof env[name] === "string") {
-        childEnv[name] = env[name];
+      if (typeof val === "string" && val.length > 0) {
+        secretEntries.set(name, val);
+        secretValues.push(val);
+      } else if (missingSecretName === null) {
+        missingSecretName = name;
       }
-    }
-    for (let i = 0; i < secretNames.length; i += 1) {
-      const name = secretNames[i];
-      childEnv[name] = env[name];
     }
 
     const redact = (msg) => redactSecrets(msg, secretValues);
+    const failRedacted = (code, msg) => fail(code, redact(msg));
+
+    const reqRes = validateChallengerRequest(request);
+    if (!reqRes.ok) {
+      return failRedacted(reqRes.code, reqRes.message);
+    }
+    const runOptsRes = validateRunOptions(runOptions);
+    if (!runOptsRes.ok) {
+      return failRedacted(runOptsRes.code, runOptsRes.message);
+    }
+    const { signal } = runOptsRes.value;
+    if (signal?.aborted) {
+      return failRedacted("RUNNER_ABORTED", "command runner aborted before start");
+    }
+
+    if (missingSecretName !== null) {
+      return failRedacted(
+        "MISSING_SECRET_ENV",
+        `missing required secret environment variable "${missingSecretName}"`,
+      );
+    }
+
+    // Build null-prototype childEnv containing strictly PATH, envAllowlist, and secretEnvNames.
+    const childEnv = Object.create(null);
+    const allowlist = runnerConfig.envAllowlist ?? [];
+    const allowSet = new Set(allowlist);
+    const secretSet = new Set(secretNames);
+
+    // Suppress Node 22 automatic forwarding of ambient NODE_V8_COVERAGE unless explicitly allowed.
+    if (!allowSet.has("NODE_V8_COVERAGE") && !secretSet.has("NODE_V8_COVERAGE")) {
+      childEnv.NODE_V8_COVERAGE = undefined;
+    }
+
+    try {
+      if (typeof env.PATH === "string") {
+        childEnv.PATH = env.PATH;
+      }
+    } catch {
+      // Ignore unreadable PATH accessor.
+    }
+    for (let i = 0; i < allowlist.length; i += 1) {
+      const name = allowlist[i];
+      try {
+        const val = env[name];
+        if (typeof val === "string") {
+          childEnv[name] = val;
+        }
+      } catch {
+        // Ignore unreadable allowlisted accessor.
+      }
+    }
+    for (const [name, val] of secretEntries) {
+      childEnv[name] = val;
+    }
 
     return new Promise((resolve) => {
       let child;
@@ -160,15 +197,17 @@ export function createCommandRunner(config, options) {
         });
       } catch (err) {
         const msg = err && typeof err.message === "string" ? err.message : "spawn failed";
-        resolve(fail("RUNNER_SPAWN_ERROR", redact(`failed to spawn command: ${msg}`)));
+        resolve(failRedacted("RUNNER_SPAWN_ERROR", `failed to spawn command: ${msg}`));
         return;
       }
 
       let settled = false;
+      let childExited = false;
       let forcedReason = null;
       let oversizeStream = null;
       let timeoutTimer = null;
       let killTimer = null;
+      let abortDisposable = null;
 
       const stdoutChunks = [];
       let stdoutBytes = 0;
@@ -184,8 +223,9 @@ export function createCommandRunner(config, options) {
           clearTimeout(killTimer);
           killTimer = null;
         }
-        if (signal) {
-          signal.removeEventListener("abort", onAbort);
+        if (abortDisposable) {
+          abortDisposable[Symbol.dispose]();
+          abortDisposable = null;
         }
       };
 
@@ -196,16 +236,37 @@ export function createCommandRunner(config, options) {
         resolve(result);
       };
 
+      const buildForcedResult = () => {
+        if (forcedReason === "timeout") {
+          return failRedacted(
+            "RUNNER_TIMEOUT",
+            `command timed out after ${runnerConfig.timeoutSeconds}s`,
+          );
+        }
+        if (forcedReason === "abort") {
+          return failRedacted("RUNNER_ABORTED", "command runner aborted");
+        }
+        return failRedacted(
+          "RUNNER_OUTPUT_TOO_LARGE",
+          `command ${oversizeStream ?? "output"} exceeded ${maxOutputBytes} bytes`,
+        );
+      };
+
       const terminateChild = (reason, streamName = null) => {
         if (forcedReason !== null) return;
         forcedReason = reason;
         oversizeStream = streamName;
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Child may have already exited.
+
+        if (childExited) {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(buildForcedResult());
+          return;
         }
+
+        // Schedule SIGKILL escalation before signalling SIGTERM so synchronous kill errors cannot orphan timers.
         killTimer = setTimeout(() => {
+          if (settled || childExited) return;
           try {
             child.kill("SIGKILL");
           } catch {
@@ -213,6 +274,12 @@ export function createCommandRunner(config, options) {
           }
         }, killGraceMs);
         killTimer.unref?.();
+
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Child may have exited or refused SIGTERM; killTimer/exit will settle.
+        }
       };
 
       const onAbort = () => {
@@ -223,7 +290,7 @@ export function createCommandRunner(config, options) {
         if (signal.aborted) {
           terminateChild("abort");
         } else {
-          signal.addEventListener("abort", onAbort, { once: true });
+          abortDisposable = addAbortListener(signal, onAbort);
         }
       }
 
@@ -259,53 +326,29 @@ export function createCommandRunner(config, options) {
       });
 
       child.on("error", (err) => {
-        const detail = err && typeof err.code === "string" ? err.code : err?.message ?? "spawn error";
-        finish(fail("RUNNER_SPAWN_ERROR", redact(`failed to spawn command: ${detail}`)));
-      });
-
-      child.on("exit", () => {
         if (forcedReason !== null) {
           child.stdout.destroy();
           child.stderr.destroy();
-          if (forcedReason === "timeout") {
-            finish(
-              fail(
-                "RUNNER_TIMEOUT",
-                `command timed out after ${runnerConfig.timeoutSeconds}s`,
-              ),
-            );
-          } else if (forcedReason === "abort") {
-            finish(fail("RUNNER_ABORTED", "command runner aborted"));
-          } else {
-            finish(
-              fail(
-                "RUNNER_OUTPUT_TOO_LARGE",
-                `command ${oversizeStream ?? "output"} exceeded ${maxOutputBytes} bytes`,
-              ),
-            );
-          }
+          finish(buildForcedResult());
+          return;
+        }
+        const detail = err && typeof err.code === "string" ? err.code : err?.message ?? "spawn error";
+        finish(failRedacted("RUNNER_SPAWN_ERROR", `failed to spawn command: ${detail}`));
+      });
+
+      child.on("exit", () => {
+        childExited = true;
+        if (forcedReason !== null) {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(buildForcedResult());
         }
       });
 
       child.on("close", (code, exitSignal) => {
         if (settled) return;
-        if (forcedReason === "timeout") {
-          finish(
-            fail("RUNNER_TIMEOUT", `command timed out after ${runnerConfig.timeoutSeconds}s`),
-          );
-          return;
-        }
-        if (forcedReason === "abort") {
-          finish(fail("RUNNER_ABORTED", "command runner aborted"));
-          return;
-        }
-        if (forcedReason === "oversize") {
-          finish(
-            fail(
-              "RUNNER_OUTPUT_TOO_LARGE",
-              `command ${oversizeStream ?? "output"} exceeded ${maxOutputBytes} bytes`,
-            ),
-          );
+        if (forcedReason !== null) {
+          finish(buildForcedResult());
           return;
         }
 
@@ -326,16 +369,16 @@ export function createCommandRunner(config, options) {
         try {
           parsed = JSON.parse(fullStdout);
         } catch {
-          finish(fail("RUNNER_MALFORMED_OUTPUT", "command stdout was not valid JSON"));
+          finish(failRedacted("RUNNER_MALFORMED_OUTPUT", "command stdout was not valid JSON"));
           return;
         }
 
         const validated = validateChallengerResponse(parsed);
         if (!validated.ok) {
           finish(
-            fail(
+            failRedacted(
               "RUNNER_INVALID_RESPONSE",
-              redact(`invalid challenger response: ${validated.message}`),
+              `invalid challenger response: ${validated.message}`,
             ),
           );
           return;
