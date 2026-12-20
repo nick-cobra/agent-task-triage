@@ -129,39 +129,45 @@ function normalizeForPurityScan(source) {
       return cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
     })
     .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
-    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/\\([^ux0-7\r\n\u2028\u2029])/g, "$1");
 }
 
 const ALLOWED_STATIC_IMPORT_RE =
   /^import\s+(?:\{[^}]*\}|[A-Za-z_$][A-Za-z0-9_$]*|\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+["'](\.\/[^"']+)["']\s*;/;
+const ALLOWED_CORE_EXPORT_RE = /^export\s+(?:const|function|class|let|var|default)\b/;
 
 function findCorePurityViolations(source) {
   const normalized = normalizeForPurityScan(source);
+  const views = [source, normalized];
   const violations = [];
 
-  for (const forbidden of [
-    /\bfetch\b/,
-    /\bprocess\b/,
-    /\bDate\b/,
-    /\bMath\b/,
-    /\brequire\b/,
-    /\bglobalThis\b/,
-  ]) {
-    if (forbidden.test(normalized)) {
-      violations.push(`forbidden reference ${forbidden}`);
+  for (const view of views) {
+    for (const forbidden of [
+      /\bfetch\b/,
+      /\bprocess\b/,
+      /\bDate\b/,
+      /\bMath\b/,
+      /\brequire\b/,
+      /\bglobalThis\b/,
+    ]) {
+      if (forbidden.test(view)) {
+        violations.push(`forbidden reference ${forbidden}`);
+      }
     }
-  }
 
-  for (const match of normalized.matchAll(/\bimport\b/g)) {
-    const slice = normalized.slice(match.index);
-    if (!ALLOWED_STATIC_IMPORT_RE.test(slice)) {
-      violations.push(`disallowed import at offset ${match.index}`);
+    for (const match of view.matchAll(/\bimport\b/g)) {
+      const slice = view.slice(match.index);
+      if (!ALLOWED_STATIC_IMPORT_RE.test(slice)) {
+        violations.push(`disallowed import at offset ${match.index}`);
+      }
     }
-  }
 
-  for (const match of normalized.matchAll(/\bexport\b[\s\S]*?\bfrom\s*["']([^"']+)["']/g)) {
-    if (!match[1].startsWith("./")) {
-      violations.push(`disallowed re-export "${match[1]}"`);
+    for (const match of view.matchAll(/\bexport\b/g)) {
+      const slice = view.slice(match.index);
+      if (!ALLOWED_CORE_EXPORT_RE.test(slice)) {
+        violations.push(`disallowed export at offset ${match.index}`);
+      }
     }
   }
 
@@ -187,8 +193,10 @@ describe("pure readiness dialogue core", () => {
       "// comment\rimport fs from 'node:fs';",
       "// comment\u2028fetch('https://example.com');",
       "// comment\u2029import 'node:path';",
+      "// x\\\nfetch('x');",
       'import pkg from "some-pkg";',
       'export { x } from "node:path";',
+      "export * /* from './ok' */ from 'node:fs';",
       'await import("./x.mjs");',
       'await import/*comment*/("node:fs");',
       'await import // comment\n ("node:fs");',
@@ -203,6 +211,7 @@ describe("pure readiness dialogue core", () => {
       "const { 'fetch': f } = global; f('x');",
       "global['\\u0066etch']('x')",
       "global['\\x66etch']('x')",
+      "global['f\\etch']('x')",
       "global['fet\\\nch']('x')",
       "global['fet\\\r\nch']('x')",
       "root['fetch']('x')",
