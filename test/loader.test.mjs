@@ -83,7 +83,40 @@ describe("local task, context, policy, and answers loader", () => {
         createHash("sha256").update("context A\n", "utf8").digest("hex"),
       );
       assert.equal(mdRes.value.contextFiles[0].content, "context A\n");
-      assert.match(mdRes.value.revision, /^[0-9a-f]{64}$/);
+      const expectedMdRevision = createHash("sha256")
+        .update(
+          JSON.stringify({
+            id: "tasks/feature.MD",
+            title: "Real Task Title",
+            body: mdContent.trim(),
+            contextFiles: [
+              {
+                path: "docs/a.txt",
+                sha256: createHash("sha256").update("context A\n", "utf8").digest("hex"),
+              },
+              {
+                path: "docs/b.txt",
+                sha256: createHash("sha256").update("context B\n", "utf8").digest("hex"),
+              },
+            ],
+          }),
+          "utf8",
+        )
+        .digest("hex");
+      assert.equal(mdRes.value.revision, expectedMdRevision);
+
+      // Mixed fence markers / differing lengths follow AC4 toggle rule
+      const mixedFenceMd = [
+        "````sh",
+        "# ignored inside fence",
+        "~~~",
+        "# Heading After Mixed Toggle",
+        "Body",
+      ].join("\n");
+      await writeFile(path.join(repo, "tasks", "mixed-fence.md"), mixedFenceMd, "utf8");
+      const mixedFenceRes = await loadTaskFile("tasks/mixed-fence.md", { cwd: repo });
+      assert.equal(mixedFenceRes.ok, true);
+      assert.equal(mixedFenceRes.value.title, "Heading After Mixed Toggle");
 
       // Identical call produces identical revision
       const mdRes2 = await loadTaskFile("repo/tasks/feature.MD", {
@@ -151,7 +184,27 @@ describe("local task, context, policy, and answers loader", () => {
         jsonStem.value.contextFiles.map((f) => f.path),
         ["docs/a.txt", "docs/b.txt"],
       );
-      assert.match(jsonStem.value.revision, /^[0-9a-f]{64}$/);
+      const expectedJsonRevision = createHash("sha256")
+        .update(
+          JSON.stringify({
+            id: "tasks/stem-task.Json",
+            title: "stem-task",
+            body: "JSON body text",
+            contextFiles: [
+              {
+                path: "docs/a.txt",
+                sha256: createHash("sha256").update("context A v2\n", "utf8").digest("hex"),
+              },
+              {
+                path: "docs/b.txt",
+                sha256: createHash("sha256").update("context B\n", "utf8").digest("hex"),
+              },
+            ],
+          }),
+          "utf8",
+        )
+        .digest("hex");
+      assert.equal(jsonStem.value.revision, expectedJsonRevision);
 
       // JSON task with explicit id, title, revision
       await writeFile(
@@ -394,10 +447,21 @@ describe("local task, context, policy, and answers loader", () => {
       await writeFile(path.join(tmp, "c1.txt"), "123456", "utf8");
       await writeFile(path.join(tmp, "c2.txt"), "abcdef", "utf8");
 
-      // null options and null option fields are treated as absent (tmp is outside process.cwd() -> exact PATH_OUTSIDE_ROOT)
-      const nullOpts = await loadTaskFile(path.join(tmp, "t.md"), null);
-      assert.equal(nullOpts.ok, false);
-      assert.equal(nullOpts.code, "PATH_OUTSIDE_ROOT");
+      // null options and null option fields are treated as absent
+      const taskAbsPath = path.join(tmp, "t.md");
+      const relFromCwd = path.relative(process.cwd(), taskAbsPath);
+      const isInsideProcessCwd =
+        relFromCwd !== "" &&
+        relFromCwd !== ".." &&
+        !relFromCwd.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relFromCwd);
+      const nullOpts = await loadTaskFile(taskAbsPath, null);
+      if (isInsideProcessCwd) {
+        assert.equal(nullOpts.ok, true);
+      } else {
+        assert.equal(nullOpts.ok, false);
+        assert.equal(nullOpts.code, "PATH_OUTSIDE_ROOT");
+      }
 
       const nullFields = await loadTaskFile("t.md", {
         cwd: tmp,
@@ -457,8 +521,11 @@ describe("local task, context, policy, and answers loader", () => {
       assert.equal(badJson.ok, false);
       assert.equal(badJson.code, "INVALID_JSON");
 
-      // Invalid option keys, symbol keys, types, and bounds
+      // Invalid option keys (including non-enumerable), symbol keys, types, and bounds
       const sym = Symbol("extra");
+      const nonEnumOpts = { cwd: tmp };
+      Object.defineProperty(nonEnumOpts, "hidden", { value: 1, enumerable: false });
+      assert.equal((await loadTaskFile("t.md", nonEnumOpts)).code, "UNKNOWN_PROPERTY");
       assert.equal((await loadTaskFile("t.md", { cwd: tmp, bogus: 1 })).code, "UNKNOWN_PROPERTY");
       assert.equal((await loadTaskFile("t.md", { cwd: tmp, [sym]: 1 })).code, "UNKNOWN_PROPERTY");
       assert.equal((await loadTaskFile("t.md", "not-obj")).code, "INVALID_TYPE");

@@ -51,7 +51,7 @@ function isPlainObject(value) {
 }
 
 function checkUnknownKeys(obj, allowedKeys, context) {
-  const keys = Object.keys(obj);
+  const keys = Object.getOwnPropertyNames(obj);
   for (let i = 0; i < keys.length; i += 1) {
     const key = keys[i];
     if (!allowedKeys.has(key)) {
@@ -178,7 +178,10 @@ async function inspectTargetFile(targetPath) {
 }
 
 async function readBoundedUtf8File(filePath, maxBytes) {
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  if (typeof fsConstants.O_NOFOLLOW !== "number") {
+    return fail("IO_ERROR", "O_NOFOLLOW is not supported on this platform");
+  }
+  const flags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
   let fh = null;
   try {
     fh = await open(filePath, flags);
@@ -231,23 +234,11 @@ async function readBoundedUtf8File(filePath, maxBytes) {
 function extractMarkdownTitle(trimmedText, fallbackTitle) {
   const lines = trimmedText.split(/\r?\n/);
   let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!inFence) {
-        inFence = true;
-        fenceChar = marker[0];
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
-        inFence = false;
-        fenceChar = "";
-        fenceLen = 0;
-      }
+    if (/^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence;
       continue;
     }
     if (inFence) {
@@ -462,8 +453,15 @@ export async function loadTaskFile(taskPath, options) {
     if (resolvedStateDir !== null) {
       try {
         stateDirReal = await realpath(resolvedStateDir);
-      } catch {
-        stateDirReal = null;
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          stateDirReal = null;
+        } else {
+          return fail(
+            "IO_ERROR",
+            `failed to resolve stateDir "${resolvedStateDir}": ${err?.code ?? "unknown error"}`,
+          );
+        }
       }
     }
 
