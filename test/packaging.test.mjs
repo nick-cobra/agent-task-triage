@@ -314,8 +314,14 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
       assert.equal(aRestartJson.priorAssessments[0].verdict, "ready");
 
       // 4. Example Project B (local loopback OpenAI-compatible HTTP fixture): needs-input (exit 3) + packaged wrapper check
+      const loopbackRequests = [];
       await withLoopbackServer(
         (req, res) => {
+          loopbackRequests.push({
+            method: req.method,
+            url: req.url,
+            authorization: req.headers.authorization,
+          });
           const chunks = [];
           req.on("data", (c) => chunks.push(c));
           req.on("end", () => {
@@ -416,6 +422,7 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
             "utf8",
           );
 
+          const countBeforeWrap = loopbackRequests.length;
           const bWrap = await runAsync(
             installedBin,
             ["start", "--task", "task.md", "--policy", "policy-wrapper.json", "--session", "proj-b-wrap", "--json"],
@@ -423,15 +430,29 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
           );
           assert.equal(bWrap.code, 3, bWrap.stderr);
           assert.equal(JSON.parse(bWrap.stdout).verdict, "needs-input");
+          assert.equal(loopbackRequests.length, countBeforeWrap + 1);
+          assert.equal(
+            loopbackRequests[loopbackRequests.length - 1].authorization,
+            "Bearer fixture-dummy-key-123",
+          );
 
-          // Verify README.md policy JSON blocks (bare "node", cwd-relative wrapper path, timeoutSeconds) and programmatic runCli from installed package
+          // Verify README.md policy & answers JSON blocks (bare "node", cwd-relative wrapper path, timeoutSeconds) and programmatic runCli from installed package
           const jsonBlocks = Array.from(readmeMd.matchAll(/```json\r?\n([\s\S]*?)```/g)).map((m) =>
             JSON.parse(m[1]),
           );
           const readmeHttpPolicy = jsonBlocks.find((b) => !Array.isArray(b) && b.runner?.type === "http");
           const readmeCmdPolicy = jsonBlocks.find((b) => !Array.isArray(b) && b.runner?.type === "command");
+          const readmeAnswers = jsonBlocks.find((b) => Array.isArray(b));
           assert.ok(readmeHttpPolicy, "README.md must include an http policy JSON block");
           assert.ok(readmeCmdPolicy, "README.md must include a command policy JSON block");
+          assert.ok(readmeAnswers, "README.md must include an answers.json array block");
+
+          const installedPkg = await import(
+            new URL(`file://${path.join(installDir, "node_modules", "agent-task-triage", "src", "index.mjs")}`).href
+          );
+          await writeFile(path.join(installDir, "readme-answers.json"), JSON.stringify(readmeAnswers), "utf8");
+          const readmeAnsRes = await installedPkg.loadAnswersFile("readme-answers.json", { cwd: installDir });
+          assert.equal(readmeAnsRes.ok, true, readmeAnsRes.message);
 
           readmeHttpPolicy.runner.endpoint = baseUrl;
           readmeCmdPolicy.runner.args = readmeCmdPolicy.runner.args.map((a) =>
@@ -450,12 +471,9 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
           assert.equal(rCmd.code, 3, rCmd.stderr);
           assert.equal(JSON.parse(rCmd.stdout).verdict, "needs-input");
 
-          const { runCli: installedRunCli } = await import(
-            new URL(`file://${path.join(installDir, "node_modules", "agent-task-triage", "src", "index.mjs")}`).href
-          );
           let cliOut = "";
           let cliErr = "";
-          const progRes = await installedRunCli(
+          const progRes = await installedPkg.runCli(
             ["start", "--task", "task.md", "--policy", "policy-readme-http.json", "--json"],
             {
               cwd: installDir,
@@ -479,6 +497,14 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
       ]) {
         const cliLines = extractShellCliLines(docText);
         assert.equal(cliLines.length > 0, true, `${docName} must contain at least one CLI example`);
+        const seenSubcommands = new Set(cliLines.map((l) => l.split(/\s+/)[1]));
+        for (const reqSub of ["start", "respond", "status", "inspect", "restart"]) {
+          assert.equal(
+            seenSubcommands.has(reqSub),
+            true,
+            `${docName} must include at least one '${reqSub}' invocation`,
+          );
+        }
         for (const line of cliLines) {
           const tokens = line.split(/\s+/).slice(1);
           const isMeta = tokens.length === 1 && (tokens[0] === "--version" || tokens[0] === "--help");
