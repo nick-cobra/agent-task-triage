@@ -11,7 +11,7 @@ readiness verdict locally.
 
 ## Prerequisites
 
-- Node.js 22+ with `agent-task-triage` installed in the project (`node_modules/.bin/agent-task-triage`).
+- Node.js 22+ with `agent-task-triage` installed in the project (`node_modules/.bin/agent-task-triage`). For local installs, invoke commands via `npx agent-task-triage ...` or with `node_modules/.bin` on `PATH`.
 - A local task file (`.md` or `.json`) and a project policy file (`policy.json`) configuring either a `command` or `http` runner.
 - Any required runner secret environment variable exported in the shell (never written into policy files, task files, or answers).
 
@@ -23,11 +23,12 @@ readiness verdict locally.
 agent-task-triage start --task task.md --policy policy.json --session task-1 --json
 ```
 
-2. **Check the exit code:**
+2. **Check the exit code (for mutating commands `start`, `respond`, `restart`):**
    - `0` (`ready`): The task is ready to implement.
    - `2` (`in-progress`): Open blocking findings remain. Read the blockers from the JSON output or via `inspect`.
    - `3` (`needs-input`): A human decision is required or `maxRounds` was reached. Stop and ask the user for input before continuing.
    - `1` (error or refusal): Read `stderr` for the error code and fix the configuration, input, or runner issue. Do not treat exit `1` as `ready`.
+   - Note: read-only `status` and `inspect` always exit `0` for any valid stored session regardless of verdict, so always read readiness from the `verdict` field.
 
 3. **Inspect current session state (read-only):**
 

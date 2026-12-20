@@ -423,6 +423,49 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
           );
           assert.equal(bWrap.code, 3, bWrap.stderr);
           assert.equal(JSON.parse(bWrap.stdout).verdict, "needs-input");
+
+          // Verify README.md policy JSON blocks (bare "node", cwd-relative wrapper path, timeoutSeconds) and programmatic runCli from installed package
+          const jsonBlocks = Array.from(readmeMd.matchAll(/```json\r?\n([\s\S]*?)```/g)).map((m) =>
+            JSON.parse(m[1]),
+          );
+          const readmeHttpPolicy = jsonBlocks.find((b) => !Array.isArray(b) && b.runner?.type === "http");
+          const readmeCmdPolicy = jsonBlocks.find((b) => !Array.isArray(b) && b.runner?.type === "command");
+          assert.ok(readmeHttpPolicy, "README.md must include an http policy JSON block");
+          assert.ok(readmeCmdPolicy, "README.md must include a command policy JSON block");
+
+          readmeHttpPolicy.runner.endpoint = baseUrl;
+          readmeCmdPolicy.runner.args = readmeCmdPolicy.runner.args.map((a) =>
+            a === "https://api.example.com" ? baseUrl : a,
+          );
+          await writeFile(path.join(installDir, "task.md"), "# README Smoke\nBilling tier TBD.\n", "utf8");
+          await writeFile(path.join(installDir, "policy-readme-http.json"), JSON.stringify(readmeHttpPolicy), "utf8");
+          await writeFile(path.join(installDir, "policy-readme-cmd.json"), JSON.stringify(readmeCmdPolicy), "utf8");
+
+          const readmeEnv = { ...isolatedEnv, TRIAGE_API_KEY: "fixture-dummy-key-123" };
+          const rCmd = await runAsync(
+            installedBin,
+            ["start", "--task", "task.md", "--policy", "policy-readme-cmd.json", "--session", "readme-cmd", "--json"],
+            { cwd: installDir, env: readmeEnv },
+          );
+          assert.equal(rCmd.code, 3, rCmd.stderr);
+          assert.equal(JSON.parse(rCmd.stdout).verdict, "needs-input");
+
+          const { runCli: installedRunCli } = await import(
+            new URL(`file://${path.join(installDir, "node_modules", "agent-task-triage", "src", "index.mjs")}`).href
+          );
+          let cliOut = "";
+          let cliErr = "";
+          const progRes = await installedRunCli(
+            ["start", "--task", "task.md", "--policy", "policy-readme-http.json", "--json"],
+            {
+              cwd: installDir,
+              env: readmeEnv,
+              stdout: { write: (s) => ((cliOut += s), true) },
+              stderr: { write: (s) => ((cliErr += s), true) },
+            },
+          );
+          assert.equal(progRes.exitCode, 3, cliErr);
+          assert.equal(JSON.parse(cliOut).verdict, "needs-input");
         },
       );
 

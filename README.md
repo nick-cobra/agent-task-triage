@@ -83,6 +83,9 @@ the bundled reference wrapper `node_modules/agent-task-triage/examples/http-comm
 
 ### 2. Run the triage workflow
 
+For local installs, run these commands via `npx agent-task-triage ...` or with
+`node_modules/.bin` on `PATH`:
+
 ```sh
 agent-task-triage --version
 agent-task-triage --help
