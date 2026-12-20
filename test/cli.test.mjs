@@ -149,6 +149,19 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
     assert.equal((await runCli(["--version"], { ...optsBase, signal: {} })).error.code, "INVALID_TYPE");
     assert.equal((await runCli(["--version"], { ...optsBase, idGenerator: "bad" })).error.code, "INVALID_TYPE");
 
+    // Non-plain options objects and invalid runner.binding
+    for (const badOpts of [[], new Date(), "not-an-object"]) {
+      const r = await runCli(["--version"], badOpts);
+      assert.equal(r.exitCode, 1);
+      assert.equal(r.error.code, "INVALID_TYPE");
+    }
+    const badBindingRes = await runCli(["--version"], {
+      ...optsBase,
+      runner: { binding: {}, run: async () => ({ ok: true, value: {} }) },
+    });
+    assert.equal(badBindingRes.exitCode, 1);
+    assert.equal(badBindingRes.error.code, "MISSING_FIELD");
+
     // Subcommand parse errors: unknown flag (--json), duplicate flag, missing required flags, stray positional
     const parseJsonCap = makeCapture();
     const parseJsonRes = await runCli(["status", "--unknown-opt", "--json"], {
@@ -159,6 +172,8 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
     assert.equal(parseJsonRes.error.code, "INVALID_ARGS");
     assert.equal(parseJsonCap.getOut(), "");
     const errEnvelope = JSON.parse(parseJsonCap.getErr());
+    assert.deepEqual(Object.keys(errEnvelope).sort(), ["error", "ok"]);
+    assert.deepEqual(Object.keys(errEnvelope.error).sort(), ["code", "message"]);
     assert.equal(errEnvelope.ok, false);
     assert.equal(errEnvelope.error.code, "INVALID_ARGS");
 
@@ -292,23 +307,20 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(startCap.getErr(), "");
 
       const startJson = JSON.parse(startCap.getOut());
-      assert.deepEqual(Object.keys(startJson).sort(), [
-        "assessmentId",
-        "findings",
-        "latestSummary",
-        "openBlockers",
-        "priorAssessments",
-        "resolutions",
-        "revision",
-        "roundCount",
-        "sessionId",
-        "taskId",
-        "title",
-        "verdict",
-      ]);
-      assert.equal(startJson.verdict, "in-progress");
-      assert.equal(startJson.openBlockers.length, 1);
-      assert.equal(startJson.latestSummary, "Round 1 found missing edge case.");
+      assert.deepEqual(startJson, {
+        sessionId: "task.md",
+        assessmentId: "assess-1",
+        taskId: "task.md",
+        revision: startJson.revision,
+        title: "Build Widget",
+        verdict: "in-progress",
+        roundCount: 1,
+        openBlockers: responses[0].findings,
+        latestSummary: responses[0].summary,
+        findings: responses[0].findings,
+        resolutions: [],
+        priorAssessments: [],
+      });
 
       // Verify persisted report.json and exact report.txt
       const encoded = encodeSessionId("task.md").value;
@@ -457,7 +469,9 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       );
       assert.equal(r2Res.exitCode, 2);
       const r2Json = JSON.parse(r2Cap.getOut());
-      assert.equal(r2Json.openBlockers.length, 2);
+      assert.deepEqual(r2Json.findings, responses[1].findings);
+      assert.deepEqual(r2Json.resolutions, responses[1].resolutions);
+      assert.deepEqual(r2Json.openBlockers, [...responses[0].findings, ...responses[1].findings]);
       assert.notEqual(r2Json.revision, startJson.revision);
 
       // Decisive status check after round 2: upheld F1 + new F2 = 2 open blockers (discriminates replay from last-round-only)
@@ -495,7 +509,9 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(r3Res.exitCode, 0);
       assert.equal(r3Res.verdict, "ready");
       const r3Json = JSON.parse(r3Cap.getOut());
-      assert.equal(r3Json.openBlockers.length, 0);
+      assert.deepEqual(r3Json.findings, []);
+      assert.deepEqual(r3Json.resolutions, responses[2].resolutions);
+      assert.deepEqual(r3Json.openBlockers, []);
       assert.equal(r3Json.revision, r2Json.revision);
       const persistedAfterR3 = (await readSession({ stateDir: path.join(tmp, DEFAULT_STATE_DIR), sessionId: "task.md" })).value;
       assert.deepEqual(persistedAfterR3.rounds[2].taskSnapshot, persistedAfterR3.rounds[1].taskSnapshot);
@@ -721,8 +737,10 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(failCalls, 1);
       assert.equal((await readSession({ stateDir, sessionId: "s1" })).code, "SESSION_NOT_FOUND");
 
-      // Injected runner throwing -> RUNNER_ERROR
+      // Injected runner throwing -> RUNNER_ERROR, zero retries, no session persisted
+      let throwCalls = 0;
       const throwingRunner = makeStubRunner(policy, async () => {
+        throwCalls += 1;
         throw new Error("boom");
       });
       const throwRes = await runCli(
@@ -731,6 +749,23 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       );
       assert.equal(throwRes.exitCode, 1);
       assert.equal(throwRes.error.code, "RUNNER_ERROR");
+      assert.equal(throwCalls, 1);
+      assert.equal((await readSession({ stateDir, sessionId: "s1" })).code, "SESSION_NOT_FOUND");
+
+      // idGenerator returning blank string on start -> INVALID_VALUE, no session persisted
+      const blankIdRes = await runCli(
+        ["start", "--task", "task.md", "--policy", "policy.json", "--session", "s1"],
+        {
+          cwd: tmp,
+          stdout: makeCapture().stdout,
+          stderr: makeCapture().stderr,
+          runner: throwingRunner,
+          idGenerator: () => "",
+        },
+      );
+      assert.equal(blankIdRes.exitCode, 1);
+      assert.equal(blankIdRes.error.code, "INVALID_VALUE");
+      assert.equal((await readSession({ stateDir, sessionId: "s1" })).code, "SESSION_NOT_FOUND");
 
       // 2. Successful start (in-progress) followed by duplicate start refusal
       const inProgRunner = makeStubRunner(policy, async () => ({
@@ -899,7 +934,7 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(ab2.error.code, "RUNNER_ABORTED");
       assert.equal((await readSession({ stateDir, sessionId: "s1" })).value.rounds.length, 1);
 
-      // 5. Live-PID lock contention -> LOCK_HELD
+      // 5. Live-PID lock contention -> LOCK_HELD, runner not called, session.json unchanged
       const s1Dir = path.join(stateDir, "sessions", encodeSessionId("s1").value);
       const lockPath = path.join(s1Dir, "lock.json");
       await writeFile(
@@ -907,12 +942,19 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
         JSON.stringify({ pid: process.pid, hostname: os.hostname(), acquiredAt: new Date().toISOString() }),
         "utf8",
       );
+      let lockRunnerCalls = 0;
+      const lockCheckRunner = makeStubRunner(policy, async () => {
+        lockRunnerCalls += 1;
+        return { ok: true, value: { version: 1, summary: "x", findings: [], resolutions: [] } };
+      });
       const lockedRes = await runCli(
         ["respond", "--session", "s1", "--answers", "ans-f1.json", "--policy", "policy.json"],
-        { cwd: tmp, stdout: makeCapture().stdout, stderr: makeCapture().stderr, runner: inProgRunner },
+        { cwd: tmp, stdout: makeCapture().stdout, stderr: makeCapture().stderr, runner: lockCheckRunner },
       );
       assert.equal(lockedRes.exitCode, 1);
       assert.equal(lockedRes.error.code, "LOCK_HELD");
+      assert.equal(lockRunnerCalls, 0);
+      assert.equal(await readFile(s1SessionPath, "utf8"), s1BeforeBytes);
       await rm(lockPath, { force: true });
 
       // 6. restart errors: missing session, TASK_ID_MISMATCH, DUPLICATE_ASSESSMENT_ID
