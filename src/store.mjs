@@ -34,6 +34,12 @@ function validateNonEmptyString(value, name) {
   return ok(value);
 }
 
+function normalizeStateDir(rawStateDir) {
+  const strRes = validateNonEmptyString(rawStateDir, "stateDir");
+  if (!strRes.ok) return strRes;
+  return ok(path.resolve(strRes.value));
+}
+
 export function encodeSessionId(sessionId) {
   const strRes = validateNonEmptyString(sessionId, "sessionId");
   if (!strRes.ok) return strRes;
@@ -94,7 +100,7 @@ async function readTextNoFollow(filePath) {
   }
 }
 
-async function ensureDirectory(dirPath, { recursive = false } = {}) {
+async function ensureDirectory(dirPath, { createParents = false } = {}) {
   const existing = await checkNotSymlink(dirPath);
   if (!existing.ok) return existing;
   if (existing.value.exists) {
@@ -103,13 +109,32 @@ async function ensureDirectory(dirPath, { recursive = false } = {}) {
     }
     return ok(dirPath);
   }
+  if (createParents) {
+    const parent = path.dirname(dirPath);
+    if (parent && parent !== dirPath) {
+      try {
+        await mkdir(parent, { recursive: true });
+      } catch (err) {
+        if (!err || err.code !== "EEXIST") {
+          return fail(
+            "IO_ERROR",
+            `failed to create parent directory "${parent}": ${err?.code ?? "unknown"}`,
+          );
+        }
+      }
+    }
+  }
+  let createdByUs = false;
   try {
-    await mkdir(dirPath, { recursive, mode: 0o700 });
-    await chmod(dirPath, 0o700).catch(() => {});
+    await mkdir(dirPath, { mode: 0o700 });
+    createdByUs = true;
   } catch (err) {
     if (!err || err.code !== "EEXIST") {
       return fail("IO_ERROR", `failed to create directory "${dirPath}": ${err?.code ?? "unknown"}`);
     }
+  }
+  if (createdByUs) {
+    await chmod(dirPath, 0o700).catch(() => {});
   }
   const verify = await checkNotSymlink(dirPath);
   if (!verify.ok) return verify;
@@ -120,7 +145,7 @@ async function ensureDirectory(dirPath, { recursive = false } = {}) {
 }
 
 async function ensureSessionDirs(stateDir, encodedId) {
-  const rootRes = await ensureDirectory(stateDir, { recursive: true });
+  const rootRes = await ensureDirectory(stateDir, { createParents: true });
   if (!rootRes.ok) return rootRes;
   const sessionsDir = path.join(stateDir, "sessions");
   const sessionsRes = await ensureDirectory(sessionsDir);
@@ -137,10 +162,13 @@ async function writeFileAtomic(targetPath, content) {
   if (preCheck.value.exists && !preCheck.value.stat.isFile()) {
     return fail("IO_ERROR", `target path is not a regular file: "${targetPath}"`);
   }
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  let tmpPath = null;
+  let tmpCreated = false;
   let fh = null;
   try {
+    tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
     fh = await open(tmpPath, "wx", 0o600);
+    tmpCreated = true;
     await fh.writeFile(content, "utf8");
     await fh.sync();
     await fh.close();
@@ -149,15 +177,19 @@ async function writeFileAtomic(targetPath, content) {
     const renameCheck = await checkNotSymlink(targetPath);
     if (!renameCheck.ok) {
       await unlink(tmpPath).catch(() => {});
+      tmpCreated = false;
       return renameCheck;
     }
     await rename(tmpPath, targetPath);
+    tmpCreated = false;
     return ok(targetPath);
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => {});
     }
-    await unlink(tmpPath).catch(() => {});
+    if (tmpCreated && tmpPath) {
+      await unlink(tmpPath).catch(() => {});
+    }
     return fail("IO_ERROR", `failed to write "${targetPath}": ${err?.code ?? "unknown error"}`);
   }
 }
@@ -166,7 +198,7 @@ export async function readSession(input) {
   if (!isPlainObject(input)) {
     return fail("INVALID_TYPE", "readSession: expected plain object input");
   }
-  const stateDirRes = validateNonEmptyString(input.stateDir, "stateDir");
+  const stateDirRes = normalizeStateDir(input.stateDir);
   if (!stateDirRes.ok) return stateDirRes;
   const encodedRes = encodeSessionId(input.sessionId);
   if (!encodedRes.ok) return encodedRes;
@@ -219,7 +251,7 @@ export async function writeSession(input) {
   if (!isPlainObject(input)) {
     return fail("INVALID_TYPE", "writeSession: expected plain object input");
   }
-  const stateDirRes = validateNonEmptyString(input.stateDir, "stateDir");
+  const stateDirRes = normalizeStateDir(input.stateDir);
   if (!stateDirRes.ok) return stateDirRes;
 
   const validated = validateSession(input.session);
@@ -243,7 +275,7 @@ export async function writeSessionReport(input) {
   if (!isPlainObject(input)) {
     return fail("INVALID_TYPE", "writeSessionReport: expected plain object input");
   }
-  const stateDirRes = validateNonEmptyString(input.stateDir, "stateDir");
+  const stateDirRes = normalizeStateDir(input.stateDir);
   if (!stateDirRes.ok) return stateDirRes;
   const encodedRes = encodeSessionId(input.sessionId);
   if (!encodedRes.ok) return encodedRes;
@@ -299,8 +331,8 @@ function parseLockRecord(text) {
   if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) {
     return null;
   }
-  if (typeof parsed.host !== "string" || parsed.host.length === 0) return null;
-  if (typeof parsed.acquiredAt !== "string" || parsed.acquiredAt.length === 0) return null;
+  if (typeof parsed.host !== "string") return null;
+  if (typeof parsed.acquiredAt !== "string") return null;
   if (typeof parsed.nonce !== "string" || parsed.nonce.length === 0) return null;
   return {
     pid: parsed.pid,
@@ -358,7 +390,7 @@ export async function withSessionLock(input, fn) {
     return fail("INVALID_TYPE", "withSessionLock: callback must be a function");
   }
 
-  const stateDirRes = validateNonEmptyString(input.stateDir, "stateDir");
+  const stateDirRes = normalizeStateDir(input.stateDir);
   if (!stateDirRes.ok) return stateDirRes;
   const encodedRes = encodeSessionId(input.sessionId);
   if (!encodedRes.ok) return encodedRes;
@@ -405,23 +437,26 @@ export async function withSessionLock(input, fn) {
   const lockSymCheck = await checkNotSymlink(lockPath);
   if (!lockSymCheck.ok) return lockSymCheck;
 
-  const nonce = randomBytes(16).toString("hex");
-  const recordPayload = `${JSON.stringify(
-    {
-      pid: ownerPid,
-      host,
-      acquiredAt: new Date().toISOString(),
-      nonce,
-    },
-    null,
-    2,
-  )}\n`;
-
-  const tmpPath = `${lockPath}.tmp-${ownerPid}-${randomBytes(8).toString("hex")}`;
+  let nonce = null;
+  let tmpPath = null;
+  let tmpCreated = false;
   let acquired = false;
   let fh = null;
   try {
+    nonce = randomBytes(16).toString("hex");
+    const recordPayload = `${JSON.stringify(
+      {
+        pid: ownerPid,
+        host,
+        acquiredAt: new Date().toISOString(),
+        nonce,
+      },
+      null,
+      2,
+    )}\n`;
+    tmpPath = `${lockPath}.tmp-${ownerPid}-${randomBytes(8).toString("hex")}`;
     fh = await open(tmpPath, "wx", 0o600);
+    tmpCreated = true;
     await fh.writeFile(recordPayload, "utf8");
     await fh.sync();
     await fh.close();
@@ -535,7 +570,9 @@ export async function withSessionLock(input, fn) {
     }
     return fail("IO_ERROR", `failed to prepare lock "${lockPath}": ${err?.code ?? "unknown error"}`);
   } finally {
-    await unlink(tmpPath).catch(() => {});
+    if (tmpCreated && tmpPath) {
+      await unlink(tmpPath).catch(() => {});
+    }
   }
 
   if (!acquired) {

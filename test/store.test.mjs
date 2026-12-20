@@ -261,11 +261,13 @@ describe("atomic local session store and exclusive lock", () => {
       const session = makeSession("s-sym");
       const enc = encodeSessionId("s-sym").value;
 
-      // 1. stateDir symlink
+      // 1. stateDir symlink (including trailing "/" and "/." aliases)
       const symState = path.join(tmp, "sym-state");
       await symlink(realTargetDir, symState);
-      assert.equal((await readSession({ stateDir: symState, sessionId: "s-sym" })).code, "SYMLINK_REFUSED");
-      assert.equal((await writeSession({ stateDir: symState, session })).code, "SYMLINK_REFUSED");
+      for (const alias of [symState, `${symState}/`, `${symState}/.`]) {
+        assert.equal((await readSession({ stateDir: alias, sessionId: "s-sym" })).code, "SYMLINK_REFUSED");
+        assert.equal((await writeSession({ stateDir: alias, session })).code, "SYMLINK_REFUSED");
+      }
 
       // 2. sessions dir symlink
       const state2 = path.join(tmp, "state2");
@@ -392,6 +394,7 @@ describe("atomic local session store and exclusive lock", () => {
         assert.equal(contended.code, "LOCK_HELD");
         assert.equal(contended.message.includes(lockPath), true);
         assert.match(contended.message, /pid=/);
+        assert.match(contended.message, /confirm no active process/);
         return "done";
       });
       assert.deepEqual(cleanRes, { ok: true, value: "done" });
@@ -407,7 +410,7 @@ describe("atomic local session store and exclusive lock", () => {
       );
       assert.deepEqual(await readdir(sessionDir), ["session.json"]);
 
-      // Different host -> LOCK_HELD
+      // Different host -> LOCK_HELD with lockPath, holder, and recovery guidance
       await writeFile(
         lockPath,
         JSON.stringify({ pid: 4242, host: "other-host", acquiredAt: "2026-01-01T00:00:00Z", nonce: "n-other" }),
@@ -419,20 +422,25 @@ describe("atomic local session store and exclusive lock", () => {
       );
       assert.equal(diffHost.ok, false);
       assert.equal(diffHost.code, "LOCK_HELD");
+      assert.equal(diffHost.message.includes(lockPath), true);
+      assert.equal(diffHost.message.includes("pid=4242"), true);
       assert.equal(diffHost.message.includes("other-host"), true);
+      assert.match(diffHost.message, /confirm no active process/);
 
-      // Corrupt lockfile -> LOCK_HELD
+      // Corrupt lockfile -> LOCK_HELD with lockPath, corruption label, and recovery guidance
       await writeFile(lockPath, "{corrupt", "utf8");
       const corruptRes = await withSessionLock({ stateDir, sessionId }, async () => "never");
       assert.equal(corruptRes.ok, false);
       assert.equal(corruptRes.code, "LOCK_HELD");
+      assert.equal(corruptRes.message.includes(lockPath), true);
       assert.match(corruptRes.message, /corrupt lockfile/);
+      assert.match(corruptRes.message, /confirm no active process/);
       assert.equal(
         (await readdir(sessionDir)).some((name) => name.includes(".tmp-")),
         false,
       );
 
-      // Rejecting/throwing isPidAlive -> fail-closed LOCK_HELD
+      // Rejecting/throwing isPidAlive -> fail-closed LOCK_HELD with lockPath, holder, and recovery guidance
       await writeFile(
         lockPath,
         JSON.stringify({ pid: 4242, host: "local-host", acquiredAt: "2026-01-01T00:00:00Z", nonce: "n-throw" }),
@@ -451,8 +459,28 @@ describe("atomic local session store and exclusive lock", () => {
       );
       assert.equal(throwAlive.ok, false);
       assert.equal(throwAlive.code, "LOCK_HELD");
+      assert.equal(throwAlive.message.includes(lockPath), true);
+      assert.equal(throwAlive.message.includes("pid=4242"), true);
+      assert.match(throwAlive.message, /confirm no active process/);
 
-      // Pre-existing lock.json.break alongside dead-PID lock.json -> LOCK_HELD naming both paths
+      // Stale recovery accepts empty-string acquiredAt per schema
+      await writeFile(
+        lockPath,
+        JSON.stringify({ pid: 4242, host: "local-host", acquiredAt: "", nonce: "n-empty-ts" }),
+        "utf8",
+      );
+      const emptyTsRes = await withSessionLock(
+        { stateDir, sessionId, hostname: "local-host", isPidAlive: () => false },
+        async () => "recovered-empty-ts",
+      );
+      assert.deepEqual(emptyTsRes, { ok: true, value: "recovered-empty-ts" });
+
+      // Pre-existing lock.json.break alongside dead-PID lock.json -> LOCK_HELD naming both paths and recovery
+      await writeFile(
+        lockPath,
+        JSON.stringify({ pid: 4242, host: "local-host", acquiredAt: "2026-01-01T00:00:00Z", nonce: "n-break" }),
+        "utf8",
+      );
       await writeFile(breakPath, "", "utf8");
       const existingBreak = await withSessionLock(
         { stateDir, sessionId, hostname: "local-host", isPidAlive: () => false },
@@ -462,6 +490,7 @@ describe("atomic local session store and exclusive lock", () => {
       assert.equal(existingBreak.code, "LOCK_HELD");
       assert.equal(existingBreak.message.includes(breakPath), true);
       assert.equal(existingBreak.message.includes(lockPath), true);
+      assert.match(existingBreak.message, /confirm no active process/);
       await unlink(breakPath);
 
       // Real dead PID (ESRCH) stale lock cleanup using default isPidAlive
@@ -532,6 +561,7 @@ describe("atomic local session store and exclusive lock", () => {
       });
 
       let fnCalls = 0;
+      let aNonce = null;
 
       const callB = withSessionLock(
         {
@@ -564,6 +594,7 @@ describe("atomic local session store and exclusive lock", () => {
         },
         async () => {
           fnCalls += 1;
+          aNonce = JSON.parse(await readFile(lockPath, "utf8")).nonce;
           aEnteredFn();
           await aGatePromise;
           return "A";
@@ -575,10 +606,12 @@ describe("atomic local session store and exclusive lock", () => {
       assert.equal(bRes.code, "LOCK_HELD");
       assert.equal(fnCalls, 1);
 
-      // Verify lock.json still belongs to A (pid 1001, not unlinked by B)
+      // Verify lock.json still belongs to A with A's exact captured nonce
       const activeLock = JSON.parse(await readFile(lockPath, "utf8"));
       assert.equal(activeLock.pid, 1001);
-      assert.notEqual(activeLock.nonce, "stale-nonce");
+      assert.equal(typeof aNonce, "string");
+      assert.notEqual(aNonce, "stale-nonce");
+      assert.equal(activeLock.nonce, aNonce);
 
       releaseA();
       const aRes = await callA;
