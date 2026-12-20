@@ -113,7 +113,7 @@ async function ensureDirectory(dirPath, { createParents = false } = {}) {
     const parent = path.dirname(dirPath);
     if (parent && parent !== dirPath) {
       try {
-        await mkdir(parent, { recursive: true });
+        await mkdir(parent, { recursive: true, mode: 0o700 });
       } catch (err) {
         if (!err || err.code !== "EEXIST") {
           return fail(
@@ -396,7 +396,7 @@ export async function withSessionLock(input, fn) {
   if (!encodedRes.ok) return encodedRes;
 
   let host;
-  if (input.hostname !== undefined) {
+  if (input.hostname !== undefined && input.hostname !== null) {
     const hostRes = validateNonEmptyString(input.hostname, "hostname");
     if (!hostRes.ok) return hostRes;
     host = hostRes.value;
@@ -405,7 +405,7 @@ export async function withSessionLock(input, fn) {
   }
 
   let ownerPid;
-  if (input.pid !== undefined) {
+  if (input.pid !== undefined && input.pid !== null) {
     if (typeof input.pid !== "number") {
       return fail("INVALID_TYPE", "pid: expected positive integer");
     }
@@ -418,7 +418,7 @@ export async function withSessionLock(input, fn) {
   }
 
   let checkAlive;
-  if (input.isPidAlive !== undefined) {
+  if (input.isPidAlive !== undefined && input.isPidAlive !== null) {
     if (typeof input.isPidAlive !== "function") {
       return fail("INVALID_TYPE", "isPidAlive: expected function");
     }

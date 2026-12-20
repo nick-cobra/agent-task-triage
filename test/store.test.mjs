@@ -70,6 +70,8 @@ describe("atomic local session store and exclusive lock", () => {
     const b = encodeSessionId("abI");
     assert.equal(a.ok, true);
     assert.equal(b.ok, true);
+    assert.equal(a.value, "s_616263");
+    assert.equal(b.value, "s_616249");
     assert.match(a.value, /^s_[0-9a-f]+$/);
     assert.notEqual(a.value.toLowerCase(), b.value.toLowerCase());
 
@@ -77,6 +79,10 @@ describe("atomic local session store and exclusive lock", () => {
     const slash = encodeSessionId("a/b");
     assert.equal(trav.ok, true);
     assert.equal(slash.ok, true);
+    assert.equal(trav.value, "s_2e2e2f6576696c");
+    assert.equal(slash.value, "s_612f62");
+    assert.match(slash.value, /^s_[0-9a-f]+$/);
+    assert.equal(slash.value.includes("/"), false);
     assert.equal(trav.value.includes("/"), false);
     assert.equal(trav.value.includes(".."), false);
     assert.notEqual(trav.value, slash.value);
@@ -140,6 +146,16 @@ describe("atomic local session store and exclusive lock", () => {
       const r2 = await readSession({ stateDir, sessionId: "sess-roundtrip" });
       assert.equal(r2.ok, true);
       assert.equal(r2.value.verdict, "ready");
+
+      // Missing parent ancestor of stateDir is created with 0o700
+      const nestedParent = path.join(tmp, "missing-parent");
+      const nestedState = path.join(nestedParent, "state");
+      const wNested = await writeSession({ stateDir: nestedState, session });
+      assert.equal(wNested.ok, true);
+      if (process.platform !== "win32") {
+        assert.equal((await stat(nestedParent)).mode & 0o777, 0o700);
+        assert.equal((await stat(nestedState)).mode & 0o777, 0o700);
+      }
 
       // Existing wider-mode stateDir keeps its permissions unchanged
       const existingDir = path.join(tmp, "existing-755");
@@ -379,6 +395,13 @@ describe("atomic local session store and exclusive lock", () => {
         (await withSessionLock({ stateDir, sessionId, isPidAlive: true }, async () => {})).code,
         "INVALID_TYPE",
       );
+
+      // Nullish optional lock options default cleanly per ??
+      const nullOptsRes = await withSessionLock(
+        { stateDir, sessionId, hostname: null, pid: null, isPidAlive: null },
+        async () => "null-defaults-ok",
+      );
+      assert.deepEqual(nullOptsRes, { ok: true, value: "null-defaults-ok" });
 
       // Clean acquire + release + readSession works while lock is held
       const session = makeSession(sessionId);
