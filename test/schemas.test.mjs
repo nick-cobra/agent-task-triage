@@ -438,6 +438,37 @@ describe("closed protocol schemas", () => {
       "INVALID_VALUE",
     );
 
+    // Valid extra enumerable object property on array is preserved and independently deep-copied
+    const arrWithMeta = [1, 2];
+    arrWithMeta.meta = { tag: "v1" };
+    const arrMetaRes = validateChallengerRequest(
+      makeChallengerRequest({ responseSchema: { list: arrWithMeta } }),
+    );
+    assert.equal(arrMetaRes.ok, true);
+    assert.deepEqual(arrMetaRes.value.responseSchema.list.meta, { tag: "v1" });
+    arrWithMeta.meta.tag = "mutated";
+    assert.equal(arrMetaRes.value.responseSchema.list.meta.tag, "v1");
+    arrMetaRes.value.responseSchema.list.meta.tag = "output-only";
+    assert.equal(arrWithMeta.meta.tag, "mutated");
+
+    // Array proxy with non-integer length descriptor -> INVALID_TYPE
+    const badLenArrayProxy = new Proxy([], {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === "length") {
+          return { value: "bad", writable: true, enumerable: false, configurable: false };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    assert.equal(
+      validateTaskSnapshot(makeTaskSnapshot({ contextFiles: badLenArrayProxy })).code,
+      "INVALID_TYPE",
+    );
+    assert.equal(
+      validateChallengerRequest(makeChallengerRequest({ responseSchema: { list: badLenArrayProxy } })).code,
+      "INVALID_TYPE",
+    );
+
     // JSON-parsed own "__proto__" becomes a safe own data property
     const parsedSchema = JSON.parse('{"__proto__":{"polluted":true},"type":"object"}');
     const protoRes = validateChallengerRequest(

@@ -196,12 +196,30 @@ function validateBoolean(value, path) {
   return ok(value);
 }
 
+function readArrayLength(arr, path) {
+  const lenDesc = Object.getOwnPropertyDescriptor(arr, "length");
+  if (
+    !lenDesc ||
+    !Object.hasOwn(lenDesc, "value") ||
+    typeof lenDesc.value !== "number" ||
+    !Number.isInteger(lenDesc.value) ||
+    lenDesc.value < 0 ||
+    lenDesc.value > 0xffffffff
+  ) {
+    return fail("INVALID_TYPE", path, "expected array with valid integer length");
+  }
+  return ok(lenDesc.value);
+}
+
 function validateArray(value, path, itemValidator) {
   if (!Array.isArray(value)) {
     return fail("INVALID_TYPE", path, "expected array");
   }
-  const out = new Array(value.length);
-  for (let i = 0; i < value.length; i += 1) {
+  const lenRes = readArrayLength(value, path);
+  if (!lenRes.ok) return lenRes;
+  const len = lenRes.value;
+  const out = new Array(len);
+  for (let i = 0; i < len; i += 1) {
     const itemPath = joinIndex(path, i);
     const desc = Object.getOwnPropertyDescriptor(value, i);
     if (!desc || !desc.enumerable) {
@@ -725,8 +743,11 @@ function cloneJsonNode(node, path, depth, visited) {
       return fail("INVALID_VALUE", path, "repeated object or array reference in responseSchema");
     }
     visited.add(node);
-    const out = new Array(node.length);
-    for (let i = 0; i < node.length; i += 1) {
+    const lenRes = readArrayLength(node, path);
+    if (!lenRes.ok) return lenRes;
+    const len = lenRes.value;
+    const out = new Array(len);
+    for (let i = 0; i < len; i += 1) {
       const itemPath = joinIndex(path, i);
       const desc = Object.getOwnPropertyDescriptor(node, i);
       if (!desc || !desc.enumerable) {
@@ -743,7 +764,7 @@ function cloneJsonNode(node, path, depth, visited) {
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
       const idx = Number(key);
-      if (Number.isInteger(idx) && idx >= 0 && idx < node.length && String(idx) === key) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < len && String(idx) === key) {
         continue;
       }
       const propPath = joinPath(path, key);
@@ -756,6 +777,12 @@ function cloneJsonNode(node, path, depth, visited) {
       }
       const res = cloneJsonNode(desc.value, propPath, depth + 1, visited);
       if (!res.ok) return res;
+      Object.defineProperty(out, key, {
+        value: res.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return ok(out);
   }
