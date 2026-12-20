@@ -121,7 +121,9 @@ describe("shared runner helpers and external-command runner", () => {
     );
 
     const validCfg = { type: "command", executable: process.execPath, args: ["-e", ""] };
-    assert.equal(createCommandRunner(validCfg, "bad").code, "INVALID_TYPE");
+    for (const nonPlain of ["bad", [], new Map(), Object.create({})]) {
+      assert.equal(createCommandRunner(validCfg, nonPlain).code, "INVALID_TYPE");
+    }
     assert.equal(createCommandRunner(validCfg, { timeoutMs: 5 }).code, "UNKNOWN_PROPERTY");
     assert.equal(createCommandRunner(validCfg, { [Symbol("extra")]: 1 }).code, "UNKNOWN_PROPERTY");
     assert.equal(createCommandRunner(validCfg, { env: [] }).code, "INVALID_TYPE");
@@ -134,7 +136,9 @@ describe("shared runner helpers and external-command runner", () => {
     assert.equal(runnerRes.ok, true);
     const runner = runnerRes.value;
 
-    assert.equal((await runner.run(makeRequest(), "bad")).code, "INVALID_TYPE");
+    for (const nonPlain of ["bad", [], new Map(), Object.create({})]) {
+      assert.equal((await runner.run(makeRequest(), nonPlain)).code, "INVALID_TYPE");
+    }
     assert.equal((await runner.run(makeRequest(), { extra: true })).code, "UNKNOWN_PROPERTY");
     assert.equal((await runner.run(makeRequest(), { [Symbol("extra")]: 1 })).code, "UNKNOWN_PROPERTY");
     assert.equal((await runner.run(makeRequest(), { signal: { aborted: false } })).code, "INVALID_TYPE");

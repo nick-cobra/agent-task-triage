@@ -252,14 +252,25 @@ export function createCommandRunner(config, options) {
         );
       };
 
+      child.on("error", (err) => {
+        if (forcedReason !== null) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(buildForcedResult());
+          return;
+        }
+        const detail = err && typeof err.code === "string" ? err.code : err?.message ?? "spawn error";
+        finish(failRedacted("RUNNER_SPAWN_ERROR", `failed to spawn command: ${detail}`));
+      });
+
       const terminateChild = (reason, streamName = null) => {
         if (forcedReason !== null) return;
         forcedReason = reason;
         oversizeStream = streamName;
 
         if (childExited) {
-          child.stdout.destroy();
-          child.stderr.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
           finish(buildForcedResult());
           return;
         }
@@ -299,48 +310,37 @@ export function createCommandRunner(config, options) {
       }, runnerConfig.timeoutSeconds * 1000);
       timeoutTimer.unref?.();
 
-      child.stdin.on("error", () => {
+      child.stdin?.on("error", () => {
         // Ignore EPIPE when child exits before consuming stdin.
       });
 
-      child.stdout.on("data", (chunk) => {
+      child.stdout?.on("data", (chunk) => {
         if (forcedReason !== null) return;
         stdoutBytes += chunk.length;
         if (stdoutBytes > maxOutputBytes) {
           terminateChild("oversize", "stdout");
-          child.stdout.destroy();
+          child.stdout?.destroy();
           return;
         }
         stdoutChunks.push(chunk);
       });
 
-      child.stderr.on("data", (chunk) => {
+      child.stderr?.on("data", (chunk) => {
         if (forcedReason !== null) return;
         stderrBytes += chunk.length;
         if (stderrBytes > maxOutputBytes) {
           terminateChild("oversize", "stderr");
-          child.stderr.destroy();
+          child.stderr?.destroy();
           return;
         }
         stderrChunks.push(chunk);
       });
 
-      child.on("error", (err) => {
-        if (forcedReason !== null) {
-          child.stdout.destroy();
-          child.stderr.destroy();
-          finish(buildForcedResult());
-          return;
-        }
-        const detail = err && typeof err.code === "string" ? err.code : err?.message ?? "spawn error";
-        finish(failRedacted("RUNNER_SPAWN_ERROR", `failed to spawn command: ${detail}`));
-      });
-
       child.on("exit", () => {
         childExited = true;
         if (forcedReason !== null) {
-          child.stdout.destroy();
-          child.stderr.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
           finish(buildForcedResult());
         }
       });
@@ -388,7 +388,7 @@ export function createCommandRunner(config, options) {
       });
 
       try {
-        child.stdin.end(`${JSON.stringify(reqRes.value)}\n`, "utf8");
+        child.stdin?.end(`${JSON.stringify(reqRes.value)}\n`, "utf8");
       } catch {
         // Ignore synchronous write error if stdin already closed.
       }
