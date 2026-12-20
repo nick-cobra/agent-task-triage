@@ -121,9 +121,8 @@ function assertDeeplyFrozenTree(value, seen = new Set()) {
   }
 }
 
-function normalizeForPurityScan(source) {
+function decodeEscapesPreservingLines(source) {
   return source
-    .replace(/\\(?:\r\n|[\n\r\u2028\u2029])/g, "")
     .replace(/\\u\{([0-9a-fA-F]+)\}/g, (match, hex) => {
       const cp = Number.parseInt(hex, 16);
       return cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
@@ -133,13 +132,32 @@ function normalizeForPurityScan(source) {
     .replace(/\\([^ux0-7\r\n\u2028\u2029])/g, "$1");
 }
 
+function foldStringConcatenations(source) {
+  let prev;
+  let curr = source;
+  const concatRe = /(["'])([^"'\\\r\n]*)\1\s*\+\s*(["'])([^"'\\\r\n]*)\3/g;
+  do {
+    prev = curr;
+    curr = curr.replace(concatRe, '"$2$4"');
+  } while (curr !== prev);
+  return curr;
+}
+
+function normalizeForPurityScan(source) {
+  const withoutContinuations = source.replace(/\\(?:\r\n|[\n\r\u2028\u2029])/g, "");
+  return foldStringConcatenations(decodeEscapesPreservingLines(withoutContinuations));
+}
+
 const ALLOWED_STATIC_IMPORT_RE =
-  /^import\s+(?:\{[^}]*\}|[A-Za-z_$][A-Za-z0-9_$]*|\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+["'](\.\/[^"']+)["']\s*;/;
+  /^import\s+(?:\{[A-Za-z0-9_$,\s]*\}|[A-Za-z_$][A-Za-z0-9_$]*|\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+["'](\.\/[A-Za-z0-9_./-]+)["']\s*;/;
 const ALLOWED_CORE_EXPORT_RE = /^export\s+(?:const|function|class|let|var|default)\b/;
 
 function findCorePurityViolations(source) {
-  const normalized = normalizeForPurityScan(source);
-  const views = [source, normalized];
+  const views = [
+    source,
+    foldStringConcatenations(decodeEscapesPreservingLines(source)),
+    normalizeForPurityScan(source),
+  ];
   const violations = [];
 
   for (const view of views) {
@@ -150,6 +168,7 @@ function findCorePurityViolations(source) {
       /\bMath\b/,
       /\brequire\b/,
       /\bglobalThis\b/,
+      /\bglobal\b/,
     ]) {
       if (forbidden.test(view)) {
         violations.push(`forbidden reference ${forbidden}`);
@@ -182,6 +201,7 @@ describe("pure readiness dialogue core", () => {
       'import fs from "node:fs";',
       "import{readFileSync}from'node:fs';",
       "import { 'semi;colon' as value } from 'pkg';",
+      "import { /* } from './ok'; */ readFileSync } from 'node:fs';",
       'const x = 1; import "node:fs";',
       'const x = 1; import{a}from"pkg";',
       "const url = 'https://x'; import fs from 'node:fs';",
@@ -194,6 +214,7 @@ describe("pure readiness dialogue core", () => {
       "// comment\u2028fetch('https://example.com');",
       "// comment\u2029import 'node:path';",
       "// x\\\nfetch('x');",
+      "// x\\\n\\u0066etch('x');",
       'import pkg from "some-pkg";',
       'export { x } from "node:path";',
       "export * /* from './ok' */ from 'node:fs';",
@@ -208,6 +229,8 @@ describe("pure readiness dialogue core", () => {
       "globalThis['fetch']('x')",
       "globalThis['Date'].now()",
       "global[('fetch')]('x')",
+      "global['fet' + 'ch']('x')",
+      "root['fet' + 'ch']('x')",
       "const { 'fetch': f } = global; f('x');",
       "global['\\u0066etch']('x')",
       "global['\\x66etch']('x')",
