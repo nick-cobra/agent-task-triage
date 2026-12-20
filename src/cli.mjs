@@ -761,6 +761,13 @@ export async function runCli(argv, options) {
         try {
           runRes = await runner.run(prepRes.value, { signal });
         } catch (err) {
+          if (signal?.aborted) {
+            return {
+              ok: false,
+              code: "RUNNER_ABORTED",
+              message: "operation aborted during runner execution; session not modified",
+            };
+          }
           return {
             ok: false,
             code: "RUNNER_ERROR",
@@ -768,7 +775,19 @@ export async function runCli(argv, options) {
           };
         }
 
-        if (!isPlainObject(runRes) || typeof runRes.ok !== "boolean") {
+        if (signal?.aborted) {
+          return {
+            ok: false,
+            code: "RUNNER_ABORTED",
+            message: "operation aborted after runner resolved; session not modified",
+          };
+        }
+
+        if (
+          !isPlainObject(runRes) ||
+          typeof runRes.ok !== "boolean" ||
+          (runRes.ok && !Object.prototype.hasOwnProperty.call(runRes, "value"))
+        ) {
           return {
             ok: false,
             code: "RUNNER_ERROR",
@@ -781,14 +800,6 @@ export async function runCli(argv, options) {
             ok: false,
             code: typeof runRes.code === "string" && runRes.code.length > 0 ? runRes.code : "RUNNER_ERROR",
             message: typeof runRes.message === "string" ? runRes.message : "runner failed",
-          };
-        }
-
-        if (signal?.aborted) {
-          return {
-            ok: false,
-            code: "RUNNER_ABORTED",
-            message: "operation aborted after runner resolved; session not modified",
           };
         }
 

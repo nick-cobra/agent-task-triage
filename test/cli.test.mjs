@@ -149,7 +149,7 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
     assert.equal((await runCli(["--version"], { ...optsBase, signal: {} })).error.code, "INVALID_TYPE");
     assert.equal((await runCli(["--version"], { ...optsBase, idGenerator: "bad" })).error.code, "INVALID_TYPE");
 
-    // Subcommand parse error with --json emits JSON error envelope on stderr and empty stdout
+    // Subcommand parse errors: unknown flag (--json), duplicate flag, missing required flags, stray positional
     const parseJsonCap = makeCapture();
     const parseJsonRes = await runCli(["status", "--unknown-opt", "--json"], {
       stdout: parseJsonCap.stdout,
@@ -161,6 +161,34 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
     const errEnvelope = JSON.parse(parseJsonCap.getErr());
     assert.equal(errEnvelope.ok, false);
     assert.equal(errEnvelope.error.code, "INVALID_ARGS");
+
+    const dupOptRes = await runCli(["status", "--session", "a", "--session", "b"], {
+      stdout: makeCapture().stdout,
+      stderr: makeCapture().stderr,
+    });
+    assert.equal(dupOptRes.exitCode, 1);
+    assert.equal(dupOptRes.error.code, "INVALID_ARGS");
+
+    const missingPolicyRes = await runCli(["start", "--task", "t.md"], {
+      stdout: makeCapture().stdout,
+      stderr: makeCapture().stderr,
+    });
+    assert.equal(missingPolicyRes.exitCode, 1);
+    assert.equal(missingPolicyRes.error.code, "INVALID_ARGS");
+
+    const missingAnswersRes = await runCli(
+      ["respond", "--session", "s1", "--policy", "p.json"],
+      { stdout: makeCapture().stdout, stderr: makeCapture().stderr },
+    );
+    assert.equal(missingAnswersRes.exitCode, 1);
+    assert.equal(missingAnswersRes.error.code, "INVALID_ARGS");
+
+    const strayPosRes = await runCli(["status", "--session", "a", "stray-positional"], {
+      stdout: makeCapture().stdout,
+      stderr: makeCapture().stderr,
+    });
+    assert.equal(strayPosRes.exitCode, 1);
+    assert.equal(strayPosRes.error.code, "INVALID_ARGS");
   });
 
   it("runs the full CLI lifecycle (start -> status/inspect -> 3-round respond -> restart -> needs-input) with exact output shapes", async () => {
@@ -191,10 +219,10 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
           ],
           resolutions: [],
         },
-        // Round 2 (respond with revised task): F1 resolved, new blocking F2 -> in-progress (exit 2)
+        // Round 2 (respond with revised task): F1 upheld, new blocking F2 -> in-progress (exit 2), 2 open blockers
         {
           version: 1,
-          summary: "Round 2 resolved F1 and raised F2 on new text.",
+          summary: "Round 2 upheld F1 and raised F2 on new text.",
           findings: [
             {
               id: "F2",
@@ -205,19 +233,20 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
             },
           ],
           resolutions: [
-            { findingId: "F1", status: "resolved", note: "Timeout added." },
+            { findingId: "F1", status: "upheld", note: "Timeout still lacks retry cap." },
           ],
         },
-        // Round 3 (respond with revised task): F2 resolved -> ready (exit 0)
+        // Round 3 (respond WITHOUT --task, reusing round 2's snapshot): both F1 and F2 resolved -> ready (exit 0)
         {
           version: 1,
           summary: "All blockers resolved.",
           findings: [],
           resolutions: [
-            { findingId: "F2", status: "resolved", note: "Retry cap added." },
+            { findingId: "F1", status: "resolved", note: "Accepted." },
+            { findingId: "F2", status: "resolved", note: "Accepted." },
           ],
         },
-        // Round 1 of restarted assessment: needsHumanDecision -> needs-input (exit 3)
+        // Restart #1: needsHumanDecision -> needs-input (exit 3)
         {
           version: 1,
           summary: "Needs human decision on pricing tier.",
@@ -225,12 +254,19 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
             {
               id: "F3",
               severity: "blocking",
-              quote: "Added retry cap 3",
+              quote: "Added timeout 5s",
               evidence: "Product choice required",
               consequence: "Cannot pick default without human",
               needsHumanDecision: true,
             },
           ],
+          resolutions: [],
+        },
+        // Restart #2: ready (exit 0), proving cumulative priorAssessments (2 entries)
+        {
+          version: 1,
+          summary: "Restart #2 ready.",
+          findings: [],
           resolutions: [],
         },
       ];
@@ -274,17 +310,50 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(startJson.openBlockers.length, 1);
       assert.equal(startJson.latestSummary, "Round 1 found missing edge case.");
 
-      // Verify persisted report.json and report.txt
+      // Verify persisted report.json and exact report.txt
       const encoded = encodeSessionId("task.md").value;
       const sessionDir = path.join(tmp, DEFAULT_STATE_DIR, "sessions", encoded);
       const savedReportJson = JSON.parse(await readFile(path.join(sessionDir, "report.json"), "utf8"));
       assert.deepEqual(savedReportJson, startJson);
       const savedReportTxt = await readFile(path.join(sessionDir, "report.txt"), "utf8");
-      assert.match(savedReportTxt, /Session: task\.md/);
-      assert.match(savedReportTxt, /Verdict: in-progress/);
-      assert.match(savedReportTxt, /F1: Widget may hang/);
+      const expectedReportTxt = [
+        "Session: task.md",
+        "Assessment: assess-1",
+        "Task: task.md (Build Widget)",
+        `Revision: ${startJson.revision}`,
+        "Verdict: in-progress",
+        "Rounds: 1",
+        "Summary: Round 1 found missing edge case.",
+        "Open blockers: 1",
+        "  - F1: Widget may hang",
+        "Prior assessments: none",
+        "",
+      ].join("\n");
+      assert.equal(savedReportTxt, expectedReportTxt);
 
-      // 2. status & inspect (text and --json) never emit task body, context, or answers
+      // 2. status & inspect (exact text and --json shapes; never emit task body, context, or answers)
+      const stTxtCap = makeCapture();
+      const stTxtRes = await runCli(["status", "--session", "task.md"], {
+        cwd: tmp,
+        stdout: stTxtCap.stdout,
+        stderr: stTxtCap.stderr,
+      });
+      assert.equal(stTxtRes.exitCode, 0);
+      assert.equal(
+        stTxtCap.getOut(),
+        [
+          "Session: task.md",
+          "Assessment: assess-1",
+          "Task: task.md",
+          `Revision: ${startJson.revision}`,
+          "Verdict: in-progress",
+          "Rounds: 1",
+          "Open blockers: 1",
+          "Prior assessments: 0",
+          "",
+        ].join("\n"),
+      );
+
       const stJsonCap = makeCapture();
       const stJsonRes = await runCli(["status", "--session", "task.md", "--json"], {
         cwd: tmp,
@@ -312,20 +381,58 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       });
       assert.equal(inspJsonRes.exitCode, 0);
       const inspObj = JSON.parse(inspJsonCap.getOut());
+      assert.deepEqual(inspObj, {
+        sessionId: "task.md",
+        assessmentId: "assess-1",
+        taskId: "task.md",
+        revision: startJson.revision,
+        verdict: "in-progress",
+        runnerBinding: stubRunner.binding,
+        rounds: [
+          {
+            round: 1,
+            revision: startJson.revision,
+            findings: responses[0].findings,
+            resolutions: [],
+          },
+        ],
+        priorAssessments: [],
+      });
       assert.equal("summary" in inspObj.rounds[0], false);
       assert.equal(inspJsonCap.getOut().includes("SECRET_BODY_TEXT"), false);
       assert.equal(inspJsonCap.getOut().includes("CONTEXT_SECRET_DATA"), false);
 
       const inspTxtCap = makeCapture();
-      await runCli(["inspect", "--session", "task.md"], {
+      const inspTxtRes = await runCli(["inspect", "--session", "task.md"], {
         cwd: tmp,
         stdout: inspTxtCap.stdout,
         stderr: inspTxtCap.stderr,
       });
+      assert.equal(inspTxtRes.exitCode, 0);
+      assert.equal(
+        inspTxtCap.getOut(),
+        [
+          "Session: task.md",
+          "Assessment: assess-1",
+          "Task: task.md",
+          `Revision: ${startJson.revision}`,
+          "Verdict: in-progress",
+          "Rounds: 1",
+          "Open blockers: 1",
+          "Prior assessments: 0",
+          "Round history:",
+          `  Round 1 (revision ${startJson.revision}):`,
+          "    Findings:",
+          "      - [blocking] F1: Widget may hang",
+          "    Resolutions: none",
+          "Prior assessments: none",
+          "",
+        ].join("\n"),
+      );
       assert.equal(inspTxtCap.getOut().includes("SECRET_BODY_TEXT"), false);
       assert.equal(inspTxtCap.getOut().includes("CONTEXT_SECRET_DATA"), false);
 
-      // 3. Round 2 respond (resolves F1, raises F2 -> in-progress exit 2)
+      // 3. Round 2 respond (upholds F1 + raises F2 -> 2 open blockers, proving upheld carry-over in status)
       await writeFile(
         path.join(tmp, "task.md"),
         "# Build Widget\nInitial body with SECRET_BODY_TEXT.\nAdded timeout 5s.\n",
@@ -350,58 +457,70 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       );
       assert.equal(r2Res.exitCode, 2);
       const r2Json = JSON.parse(r2Cap.getOut());
-      assert.equal(r2Json.openBlockers.length, 1);
-      assert.equal(r2Json.openBlockers[0].id, "F2");
+      assert.equal(r2Json.openBlockers.length, 2);
+      assert.notEqual(r2Json.revision, startJson.revision);
 
-      // 4. Round 3 respond (resolves F2 raised in round 2 -> ready exit 0)
-      await writeFile(
-        path.join(tmp, "task.md"),
-        "# Build Widget\nInitial body with SECRET_BODY_TEXT.\nAdded timeout 5s.\nAdded retry cap 3.\n",
-        "utf8",
-      );
+      // Decisive status check after round 2: upheld F1 + new F2 = 2 open blockers (discriminates replay from last-round-only)
+      const st2Cap = makeCapture();
+      const st2Res = await runCli(["status", "--session", "task.md", "--json"], {
+        cwd: tmp,
+        stdout: st2Cap.stdout,
+        stderr: st2Cap.stderr,
+      });
+      assert.equal(st2Res.exitCode, 0);
+      assert.equal(JSON.parse(st2Cap.getOut()).openBlockerCount, 2);
+
+      // 4. Round 3 respond WITHOUT --task (reuses round 2's taskSnapshot and revision, NOT round 1's; resolves F1 & F2 -> ready exit 0)
       await writeFile(
         path.join(tmp, "ans2.json"),
         JSON.stringify([
           {
-            findingId: "F2",
-            disposition: "accepted",
+            findingId: "F1",
+            disposition: "rejected",
             explanation: "ANSWER_PRIVATE_EXPLANATION_2",
-            citation: { path: "task", quote: "Added retry cap 3" },
+          },
+          {
+            findingId: "F2",
+            disposition: "rejected",
+            explanation: "ANSWER_PRIVATE_EXPLANATION_3",
           },
         ]),
         "utf8",
       );
       const r3Cap = makeCapture();
       const r3Res = await runCli(
-        ["respond", "--session", "task.md", "--answers", "ans2.json", "--policy", "policy.json", "--task", "task.md", "--json"],
+        ["respond", "--session", "task.md", "--answers", "ans2.json", "--policy", "policy.json", "--json"],
         { cwd: tmp, stdout: r3Cap.stdout, stderr: r3Cap.stderr, runner: stubRunner },
       );
       assert.equal(r3Res.exitCode, 0);
       assert.equal(r3Res.verdict, "ready");
       const r3Json = JSON.parse(r3Cap.getOut());
       assert.equal(r3Json.openBlockers.length, 0);
+      assert.equal(r3Json.revision, r2Json.revision);
+      const persistedAfterR3 = (await readSession({ stateDir: path.join(tmp, DEFAULT_STATE_DIR), sessionId: "task.md" })).value;
+      assert.deepEqual(persistedAfterR3.rounds[2].taskSnapshot, persistedAfterR3.rounds[1].taskSnapshot);
 
-      // Decisive 3-round openBlockerCount check: status --json agrees with report.json openBlockers.length (0)
+      // Status after round 3 agrees with report.json openBlockers.length (0)
       const st3Cap = makeCapture();
-      await runCli(["status", "--session", "task.md", "--json"], {
+      const st3Res = await runCli(["status", "--session", "task.md", "--json"], {
         cwd: tmp,
         stdout: st3Cap.stdout,
         stderr: st3Cap.stderr,
       });
-      const st3Obj = JSON.parse(st3Cap.getOut());
-      assert.equal(st3Obj.openBlockerCount, r3Json.openBlockers.length);
-      assert.equal(st3Obj.openBlockerCount, 0);
+      assert.equal(st3Res.exitCode, 0);
+      assert.equal(JSON.parse(st3Cap.getOut()).openBlockerCount, r3Json.openBlockers.length);
 
       // Inspect never emits answer explanations
       const insp3Cap = makeCapture();
-      await runCli(["inspect", "--session", "task.md", "--json"], {
+      const insp3Res = await runCli(["inspect", "--session", "task.md", "--json"], {
         cwd: tmp,
         stdout: insp3Cap.stdout,
         stderr: insp3Cap.stderr,
       });
+      assert.equal(insp3Res.exitCode, 0);
       assert.equal(insp3Cap.getOut().includes("ANSWER_PRIVATE_EXPLANATION"), false);
 
-      // 5. restart -> preserves priorAssessments and enters needs-input (exit 3)
+      // 5. restart #1 -> preserves priorAssessments[0] and enters needs-input (exit 3)
       const restCap = makeCapture();
       const restRes = await runCli(
         ["restart", "--session", "task.md", "--task", "task.md", "--policy", "policy.json", "--json"],
@@ -414,6 +533,35 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(restJson.priorAssessments.length, 1);
       assert.equal(restJson.priorAssessments[0].assessmentId, "assess-1");
       assert.equal(restJson.priorAssessments[0].verdict, "ready");
+
+      // 6. restart #2 -> cumulatively preserves [assess-1, assess-2] in order
+      const rest2Cap = makeCapture();
+      const rest2Res = await runCli(
+        ["restart", "--session", "task.md", "--task", "task.md", "--policy", "policy.json", "--json"],
+        { cwd: tmp, stdout: rest2Cap.stdout, stderr: rest2Cap.stderr, runner: stubRunner, idGenerator },
+      );
+      assert.equal(rest2Res.exitCode, 0);
+      assert.equal(rest2Res.assessmentId, "assess-3");
+      const rest2Json = JSON.parse(rest2Cap.getOut());
+      assert.equal(rest2Json.priorAssessments.length, 2);
+      assert.equal(rest2Json.priorAssessments[0].assessmentId, "assess-1");
+      assert.equal(rest2Json.priorAssessments[0].verdict, "ready");
+      assert.equal(rest2Json.priorAssessments[1].assessmentId, "assess-2");
+      assert.equal(rest2Json.priorAssessments[1].verdict, "needs-input");
+
+      // 7. restart colliding with FIRST prior assessmentId ("assess-1") -> DUPLICATE_ASSESSMENT_ID
+      const dupPriorRes = await runCli(
+        ["restart", "--session", "task.md", "--task", "task.md", "--policy", "policy.json"],
+        {
+          cwd: tmp,
+          stdout: makeCapture().stdout,
+          stderr: makeCapture().stderr,
+          runner: stubRunner,
+          idGenerator: () => "assess-1",
+        },
+      );
+      assert.equal(dupPriorRes.exitCode, 1);
+      assert.equal(dupPriorRes.error.code, "DUPLICATE_ASSESSMENT_ID");
     });
   });
 
@@ -649,12 +797,47 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(disallowed.error.code, "DISALLOWED_NEW_BLOCKER");
       assert.equal((await readSession({ stateDir, sessionId: "s1" })).value.rounds.length, 1);
 
-      // 4. Abort during runner.run AND abort after runner.run resolves before writes
+      // 3b. Malformed runner outputs on respond and restart -> exit 1, RUNNER_ERROR, 1 call, byte-identical session.json
+      const s1SessionPath = path.join(stateDir, "sessions", encodeSessionId("s1").value, "session.json");
+      const s1BeforeBytes = await readFile(s1SessionPath, "utf8");
+      for (const badPayload of [{ ok: true }, "not-an-object", {}]) {
+        let badCalls = 0;
+        const badRunner = makeStubRunner(policy, async () => {
+          badCalls += 1;
+          return badPayload;
+        });
+        const badResp = await runCli(
+          ["respond", "--session", "s1", "--answers", "ans-f1.json", "--policy", "policy.json"],
+          { cwd: tmp, stdout: makeCapture().stdout, stderr: makeCapture().stderr, runner: badRunner },
+        );
+        assert.equal(badResp.exitCode, 1);
+        assert.equal(badResp.error.code, "RUNNER_ERROR");
+        assert.equal(badCalls, 1);
+        assert.equal(await readFile(s1SessionPath, "utf8"), s1BeforeBytes);
+
+        badCalls = 0;
+        const badRestart = await runCli(
+          ["restart", "--session", "s1", "--task", "task.md", "--policy", "policy.json"],
+          {
+            cwd: tmp,
+            stdout: makeCapture().stdout,
+            stderr: makeCapture().stderr,
+            runner: badRunner,
+            idGenerator: () => "a-malformed",
+          },
+        );
+        assert.equal(badRestart.exitCode, 1);
+        assert.equal(badRestart.error.code, "RUNNER_ERROR");
+        assert.equal(badCalls, 1);
+        assert.equal(await readFile(s1SessionPath, "utf8"), s1BeforeBytes);
+      }
+
+      // 4. Abort during runner.run (even when runner returns non-abort failure or throws) AND abort after runner resolves
       const duringAbort = new AbortController();
       const abortDuringRunner = makeStubRunner(policy, async (_req, { signal }) => {
         duringAbort.abort();
         assert.equal(signal.aborted, true);
-        return { ok: false, code: "RUNNER_ABORTED", message: "aborted" };
+        return { ok: false, code: "RUNNER_NETWORK_ERROR", message: "socket closed" };
       });
       const ab1 = await runCli(
         ["respond", "--session", "s1", "--answers", "ans-f1.json", "--policy", "policy.json"],
@@ -668,7 +851,26 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       );
       assert.equal(ab1.exitCode, 1);
       assert.equal(ab1.error.code, "RUNNER_ABORTED");
-      assert.equal((await readSession({ stateDir, sessionId: "s1" })).value.rounds.length, 1);
+      assert.equal(await readFile(s1SessionPath, "utf8"), s1BeforeBytes);
+
+      const throwAbort = new AbortController();
+      const abortThrowRunner = makeStubRunner(policy, async () => {
+        throwAbort.abort();
+        throw new Error("interrupted");
+      });
+      const abThrow = await runCli(
+        ["respond", "--session", "s1", "--answers", "ans-f1.json", "--policy", "policy.json"],
+        {
+          cwd: tmp,
+          stdout: makeCapture().stdout,
+          stderr: makeCapture().stderr,
+          runner: abortThrowRunner,
+          signal: throwAbort.signal,
+        },
+      );
+      assert.equal(abThrow.exitCode, 1);
+      assert.equal(abThrow.error.code, "RUNNER_ABORTED");
+      assert.equal(await readFile(s1SessionPath, "utf8"), s1BeforeBytes);
 
       const postAbort = new AbortController();
       const abortAfterRunner = makeStubRunner(policy, async () => {
@@ -787,7 +989,7 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       assert.equal(repFailRes.error.code, "IO_ERROR");
       assert.match(repFailCap.getErr(), /session\.json was saved/);
 
-      // Authoritative session.json is readable by status and inspect (exit 0)
+      // Authoritative session.json is readable by status and inspect (text and --json, exit 0)
       const s2StatusCap = makeCapture();
       const s2Status = await runCli(["status", "--session", "s2", "--json"], {
         cwd: tmp,
@@ -796,6 +998,24 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
       });
       assert.equal(s2Status.exitCode, 0);
       assert.equal(JSON.parse(s2StatusCap.getOut()).verdict, "ready");
+
+      const s2InspectTxtCap = makeCapture();
+      const s2InspectTxt = await runCli(["inspect", "--session", "s2"], {
+        cwd: tmp,
+        stdout: s2InspectTxtCap.stdout,
+        stderr: s2InspectTxtCap.stderr,
+      });
+      assert.equal(s2InspectTxt.exitCode, 0);
+      assert.match(s2InspectTxtCap.getOut(), /Verdict: ready/);
+
+      const s2InspectJsonCap = makeCapture();
+      const s2InspectJson = await runCli(["inspect", "--session", "s2", "--json"], {
+        cwd: tmp,
+        stdout: s2InspectJsonCap.stdout,
+        stderr: s2InspectJsonCap.stderr,
+      });
+      assert.equal(s2InspectJson.exitCode, 0);
+      assert.equal(JSON.parse(s2InspectJsonCap.getOut()).verdict, "ready");
 
       // Remove blocking directory and recover via restart -> writes fresh report.json and report.txt
       await rm(blockingReportDir, { recursive: true, force: true });
