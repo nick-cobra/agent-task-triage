@@ -135,8 +135,12 @@ function decodeEscapesPreservingLines(source) {
 function foldStringConcatenations(source) {
   let prev;
   let curr = source;
-  const parenLiteralRe = /\(\s*(["'])([^"'\\\r\n]*)\1\s*\)/g;
-  const concatRe = /(["'])([^"'\\\r\n]*)\1\s*\+\s*(["'])([^"'\\\r\n]*)\3/g;
+  const ws = "(?:\\s|/\\*[\\s\\S]*?\\*/|//[^\\n\\r\\u2028\\u2029]*)*";
+  const parenLiteralRe = new RegExp(`\\(${ws}(["'])([^"'\\\\\\r\\n]*)\\1${ws}\\)`, "g");
+  const concatRe = new RegExp(
+    `(["'])([^"'\\\\\\r\\n]*)\\1${ws}\\+${ws}(["'])([^"'\\\\\\r\\n]*)\\3`,
+    "g",
+  );
   do {
     prev = curr;
     curr = curr.replace(parenLiteralRe, '"$2"').replace(concatRe, '"$2$4"');
@@ -172,6 +176,7 @@ function findCorePurityViolations(source) {
       /\bglobal\b/,
       /\bFunction\b/,
       /\beval\b/,
+      /\bconstructor\b/,
     ]) {
       if (forbidden.test(view)) {
         violations.push(`forbidden reference ${forbidden}`);
@@ -235,7 +240,9 @@ describe("pure readiness dialogue core", () => {
       "global['fet' + 'ch']('x')",
       "root['fet' + 'ch']('x')",
       "root['fet' + ('ch')]('https://x')",
+      "root['fet' + /* gap */ 'ch']('https://x')",
       "Function('return this')()['fet' + ('ch')]('https://x')",
+      "({}).constructor.constructor('return this')()['fet' + /* gap */ 'ch']('https://x')",
       "const { 'fetch': f } = global; f('x');",
       "global['\\u0066etch']('x')",
       "global['\\x66etch']('x')",
