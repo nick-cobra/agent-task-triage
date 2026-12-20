@@ -160,6 +160,11 @@ function normalizeForPurityScan(source) {
 const ALLOWED_STATIC_IMPORT_RE =
   /^import\s+(?:\{[A-Za-z0-9_$,\s]*\}|[A-Za-z_$][A-Za-z0-9_$]*|\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+["'](\.\/[A-Za-z0-9_./-]+)["']\s*;/;
 const ALLOWED_CORE_EXPORT_RE = /^export\s+(?:const|function|class|let|var|default)\b/;
+const COMMENT_OR_WS = "(?:\\s|/\\*[\\s\\S]*?\\*/|//[^\\n\\r\\u2028\\u2029]*)*";
+const COMPUTED_CALL_RE = new RegExp(`\\]${COMMENT_OR_WS}\\(`);
+const COMPUTED_EXPR_BRACKET_RE = new RegExp(
+  `(?:[A-Za-z0-9_$\\)\\]}]|\\?\\.)${COMMENT_OR_WS}\\[[^\\]]*["'\`(]`,
+);
 
 function findCorePurityViolations(source) {
   const views = [
@@ -170,6 +175,12 @@ function findCorePurityViolations(source) {
   const violations = [];
 
   for (const view of views) {
+    if (COMPUTED_CALL_RE.test(view)) {
+      violations.push("disallowed computed property invocation");
+    }
+    if (COMPUTED_EXPR_BRACKET_RE.test(view)) {
+      violations.push("disallowed computed expression property access");
+    }
     for (const forbidden of [
       /\bfetch\b/,
       /\bprocess\b/,
@@ -248,6 +259,9 @@ describe("pure readiness dialogue core", () => {
       "Function('return this')()['fet' + ('ch')]('https://x')",
       "({}).constructor.constructor('return this')()['fet' + /* gap */ 'ch']('https://x')",
       "({})[`con${'structor'}`][`con${'structor'}`]('return this')()[`fet${'ch'}`]('https://x')",
+      "({})[`con${'structor'.trim()}`][`con${'structor'.trim()}`]('return this')()[`fet${'ch'.trim()}`]('https://x')",
+      "const f = root[`fet${'ch'.trim()}`]; f('https://x');",
+      "root[buildKey()]('https://x')",
       "root[`fet${'ch'}`]('https://x')",
       "const { 'fetch': f } = global; f('x');",
       "global['\\u0066etch']('x')",
