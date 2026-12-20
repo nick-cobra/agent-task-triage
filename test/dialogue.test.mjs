@@ -13,6 +13,13 @@ import {
 const DIGEST_A = "a".repeat(64);
 const DIGEST_B = "b".repeat(64);
 
+function assertRefusal(res, expectedCode) {
+  assert.equal(res.ok, false, `expected refusal ${expectedCode}, got ok: true`);
+  assert.equal(res.code, expectedCode);
+  assert.equal(typeof res.message, "string");
+  assert.equal(res.message.length > 0, true);
+}
+
 function makeTask(overrides = {}) {
   return {
     version: 1,
@@ -103,8 +110,53 @@ function deepFreeze(value) {
   return value;
 }
 
+function assertDeeplyFrozenTree(value, seen = new Set()) {
+  if (value && typeof value === "object") {
+    assert.equal(Object.isFrozen(value), true, "expected every schema node to be frozen");
+    assert.equal(seen.has(value), false, "expected tree-shaped schema with zero shared references");
+    seen.add(value);
+    for (const key of Object.keys(value)) {
+      assertDeeplyFrozenTree(value[key], seen);
+    }
+  }
+}
+
+function findCorePurityViolations(source) {
+  const violations = [];
+  const staticSpecifiers = [
+    ...source.matchAll(/^\s*import\s+[\s\S]*?\bfrom\s*["']([^"']+)["']/gm),
+    ...source.matchAll(/^\s*import\s*["']([^"']+)["']/gm),
+    ...source.matchAll(/^\s*export\s+[\s\S]*?\bfrom\s*["']([^"']+)["']/gm),
+  ];
+  for (const match of staticSpecifiers) {
+    if (!match[1].startsWith("./")) {
+      violations.push(`disallowed specifier "${match[1]}"`);
+    }
+  }
+  if (/\bimport\s*\(/.test(source)) {
+    violations.push("dynamic import()");
+  }
+  if (/\brequire\s*\(/.test(source)) {
+    violations.push("require()");
+  }
+  for (const forbidden of [/\bfetch\b/, /\bprocess\b/, /\bDate\.now\b/, /\bMath\.random\b/]) {
+    if (forbidden.test(source)) {
+      violations.push(`forbidden reference ${forbidden}`);
+    }
+  }
+  return violations;
+}
+
 describe("pure readiness dialogue core", () => {
   it("enforces static core purity across all src/core/*.mjs modules and deterministic outputs", () => {
+    // Regression checks proving prohibited imports fail the scanner
+    assert.equal(findCorePurityViolations('import "node:fs";').length > 0, true);
+    assert.equal(findCorePurityViolations('import fs from "node:fs";').length > 0, true);
+    assert.equal(findCorePurityViolations('import pkg from "some-pkg";').length > 0, true);
+    assert.equal(findCorePurityViolations('export { x } from "node:path";').length > 0, true);
+    assert.equal(findCorePurityViolations('await import("./x.mjs");').length > 0, true);
+    assert.equal(findCorePurityViolations('import { x } from "./schemas.mjs";').length, 0);
+
     const coreDirUrl = new URL("../src/core/", import.meta.url);
     const coreFiles = readdirSync(coreDirUrl)
       .filter((name) => name.endsWith(".mjs"))
@@ -113,19 +165,7 @@ describe("pure readiness dialogue core", () => {
 
     for (const file of coreFiles) {
       const source = readFileSync(new URL(file, coreDirUrl), "utf8");
-      const importMatches = [...source.matchAll(/^\s*import\s+[\s\S]*?from\s+["']([^"']+)["']/gm)];
-      for (const match of importMatches) {
-        assert.equal(
-          match[1].startsWith("./"),
-          true,
-          `${file} may only import relative ./ core modules, found "${match[1]}"`,
-        );
-      }
-      assert.equal(/\bimport\s*\(/.test(source), false, `${file} must not use dynamic import()`);
-      assert.equal(/\brequire\s*\(/.test(source), false, `${file} must not call require()`);
-      for (const forbidden of [/\bfetch\b/, /\bprocess\b/, /\bDate\.now\b/, /\bMath\.random\b/]) {
-        assert.equal(forbidden.test(source), false, `${file} must not reference ${forbidden}`);
-      }
+      assert.deepEqual(findCorePurityViolations(source), [], `${file} violated purity rules`);
     }
 
     const task = makeTask();
@@ -150,21 +190,45 @@ describe("pure readiness dialogue core", () => {
   });
 
   it("exposes a deeply frozen tree-shaped CHALLENGER_RESPONSE_SCHEMA and canonical instructions", () => {
-    assert.equal(Object.isFrozen(CHALLENGER_RESPONSE_SCHEMA), true);
-    assert.equal(Object.isFrozen(CHALLENGER_RESPONSE_SCHEMA.properties), true);
-    assert.equal(Object.isFrozen(CHALLENGER_RESPONSE_SCHEMA.properties.findings.items), true);
-    assert.equal(CHALLENGER_RESPONSE_SCHEMA.additionalProperties, false);
-    assert.deepEqual(CHALLENGER_RESPONSE_SCHEMA.required, [
-      "version",
-      "summary",
-      "findings",
-      "resolutions",
-    ]);
-    assert.equal(CHALLENGER_RESPONSE_SCHEMA.properties.version.const, 1);
-    assert.equal(
-      CHALLENGER_RESPONSE_SCHEMA.properties.findings.items.properties.id.minLength,
-      1,
-    );
+    assertDeeplyFrozenTree(CHALLENGER_RESPONSE_SCHEMA);
+    assert.deepEqual(CHALLENGER_RESPONSE_SCHEMA, {
+      type: "object",
+      additionalProperties: false,
+      required: ["version", "summary", "findings", "resolutions"],
+      properties: {
+        version: { type: "integer", const: 1 },
+        summary: { type: "string" },
+        findings: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["id", "severity", "quote", "evidence", "consequence"],
+            properties: {
+              id: { type: "string", minLength: 1 },
+              severity: { type: "string", enum: ["blocking", "advisory"] },
+              quote: { type: "string", minLength: 1 },
+              evidence: { type: "string", minLength: 1 },
+              consequence: { type: "string", minLength: 1 },
+              needsHumanDecision: { type: "boolean" },
+            },
+          },
+        },
+        resolutions: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["findingId", "status", "note"],
+            properties: {
+              findingId: { type: "string", minLength: 1 },
+              status: { type: "string", enum: ["resolved", "upheld", "withdrawn"] },
+              note: { type: "string", minLength: 1 },
+            },
+          },
+        },
+      },
+    });
 
     const task1 = makeTask();
     const policy = makePolicy();
@@ -175,16 +239,44 @@ describe("pure readiness dialogue core", () => {
     assert.equal(r1Req.ok, true);
     assert.equal(validateChallengerRequest(r1Req.value).ok, true);
     assert.notEqual(r1Req.value.responseSchema, CHALLENGER_RESPONSE_SCHEMA);
-    assert.match(r1Req.value.instructions, /responseSchema/);
-    assert.match(r1Req.value.instructions, /resolutions must be an empty array/);
+    assert.notEqual(
+      r1Req.value.responseSchema.properties.findings.items,
+      CHALLENGER_RESPONSE_SCHEMA.properties.findings.items,
+    );
+    assert.match(
+      r1Req.value.instructions,
+      /responseSchema \(version: 1, summary, findings, resolutions\)/,
+    );
+    assert.match(r1Req.value.instructions, /Every finding id must be unique/);
+    assert.match(r1Req.value.instructions, /On round 1, resolutions must be an empty array \[\]/);
 
-    // Mutating returned request.responseSchema does not affect CHALLENGER_RESPONSE_SCHEMA or next request
+    // Mutating nested fields in request.responseSchema does not affect CHALLENGER_RESPONSE_SCHEMA or next request
     r1Req.value.responseSchema.additionalProperties = true;
+    r1Req.value.responseSchema.properties.findings.items.properties.id.minLength = 99;
+    r1Req.value.responseSchema.properties.resolutions.items.required.push("extra");
     assert.equal(CHALLENGER_RESPONSE_SCHEMA.additionalProperties, false);
+    assert.equal(
+      CHALLENGER_RESPONSE_SCHEMA.properties.findings.items.properties.id.minLength,
+      1,
+    );
+    assert.deepEqual(CHALLENGER_RESPONSE_SCHEMA.properties.resolutions.items.required, [
+      "findingId",
+      "status",
+      "note",
+    ]);
     const r1ReqAgain = prepareReview({ session, task: task1, policy, runnerBinding });
     assert.equal(r1ReqAgain.value.responseSchema.additionalProperties, false);
+    assert.equal(
+      r1ReqAgain.value.responseSchema.properties.findings.items.properties.id.minLength,
+      1,
+    );
+    assert.deepEqual(r1ReqAgain.value.responseSchema.properties.resolutions.items.required, [
+      "findingId",
+      "status",
+      "note",
+    ]);
 
-    // Round 2 instructions list prior finding IDs to avoid and open blocker IDs to resolve
+    // Round 2 instructions serialize prior finding IDs and open blocker IDs unambiguously as JSON arrays
     const applied1 = applyReview({
       session,
       task: task1,
@@ -192,7 +284,7 @@ describe("pure readiness dialogue core", () => {
       runnerBinding,
       response: makeResponse({
         findings: [
-          makeFinding({ id: "F1", severity: "blocking" }),
+          makeFinding({ id: "F1, A", severity: "blocking" }),
           makeFinding({ id: "F2", severity: "advisory" }),
         ],
       }),
@@ -208,16 +300,25 @@ describe("pure readiness dialogue core", () => {
       task: task2,
       policy,
       runnerBinding,
-      answers: [makeAnswer({ findingId: "F1" })],
+      answers: [makeAnswer({ findingId: "F1, A" })],
     });
     assert.equal(r2Req.ok, true);
     assert.equal(validateChallengerRequest(r2Req.value).ok, true);
-    assert.match(r2Req.value.instructions, /F1, F2/);
-    assert.match(r2Req.value.instructions, /open blocker ids: F1/);
-    assert.match(r2Req.value.instructions, /changedText/);
+    assert.match(
+      r2Req.value.instructions,
+      /must not reuse any prior finding id \(prior finding ids: \["F1, A","F2"\]\)/,
+    );
+    assert.match(
+      r2Req.value.instructions,
+      /resolutions must contain exactly one entry \(resolved, upheld, or withdrawn\) for every open blocking finding id \(open blocker ids: \["F1, A"\]\)/,
+    );
+    assert.match(
+      r2Req.value.instructions,
+      /any new finding with severity "blocking" must quote text appearing verbatim in changedText/,
+    );
   });
 
-  it("handles clean, advisory-only, multi-round resolution, upheld carry-forward, changed-material, human-decision, and maxRounds exhaustion", () => {
+  it("handles clean, advisory-only, two-round ready, three-round upheld carry-forward, changed-material, human-decision, and maxRounds exhaustion", () => {
     const task1 = makeTask();
     const policy = makePolicy({ maxRounds: 3 });
     const runnerBinding = makeBinding();
@@ -252,21 +353,21 @@ describe("pure readiness dialogue core", () => {
     assert.equal(advRes.ok, true);
     assert.equal(advRes.value.verdict, "ready");
 
-    // Multi-round: R1 blockers -> R2 upheld + new blocker on changed CRLF line -> R3 resolved/withdrawn -> ready
+    // Two-round ready transition with valid task & context citations and resolved/withdrawn resolutions
     const task1Crlf = makeTask({
       body: "Line one of body.\r\nLine two of body.",
       contextFiles: [
         { path: "docs/spec.md", sha256: DIGEST_A, content: "Spec line A\r\nSpec line B" },
       ],
     });
-    const sMulti = createSession({
-      id: "s-multi",
+    const sTwoRound = createSession({
+      id: "s-two-round",
       assessmentId: "a1",
       task: task1Crlf,
       runnerBinding,
     }).value;
-    const r1 = applyReview({
-      session: sMulti,
+    const tr1 = applyReview({
+      session: sTwoRound,
       task: task1Crlf,
       policy,
       runnerBinding,
@@ -274,9 +375,8 @@ describe("pure readiness dialogue core", () => {
         findings: [makeFinding({ id: "F1" }), makeFinding({ id: "F2" })],
       }),
     });
-    assert.equal(r1.ok, true);
-    assert.equal(r1.value.verdict, "in-progress");
-    assert.equal(r1.value.openBlockers.length, 2);
+    assert.equal(tr1.ok, true);
+    assert.equal(tr1.value.verdict, "in-progress");
 
     const task2Crlf = makeTask({
       revision: "rev-2",
@@ -299,8 +399,27 @@ describe("pure readiness dialogue core", () => {
         citation: { path: "docs/spec.md", quote: "Spec line B\nNew spec clause." },
       }),
     ];
+    const tr2Ready = applyReview({
+      session: tr1.value.session,
+      task: task2Crlf,
+      policy,
+      runnerBinding,
+      answers: r2Answers,
+      response: makeResponse({
+        resolutions: [
+          makeResolution({ findingId: "F1", status: "resolved", note: "Clarified in body." }),
+          makeResolution({ findingId: "F2", status: "withdrawn", note: "Covered by spec." }),
+        ],
+      }),
+    });
+    assert.equal(tr2Ready.ok, true);
+    assert.equal(tr2Ready.value.verdict, "ready");
+    assert.deepEqual(tr2Ready.value.openBlockers, []);
+    assert.equal(validateSession(tr2Ready.value.session).ok, true);
+
+    // Three-round journey: R2 upheld + new blocker on changed CRLF line -> R3 request priorRounds mapping -> R3 ready
     const req2 = prepareReview({
-      session: r1.value.session,
+      session: tr1.value.session,
       task: task2Crlf,
       policy,
       runnerBinding,
@@ -308,23 +427,28 @@ describe("pure readiness dialogue core", () => {
     });
     assert.equal(req2.ok, true);
     assert.deepEqual(req2.value.changedText, ["Added edge-case rule.", "New spec clause."]);
-    assert.equal(req2.value.priorRounds.length, 1);
-    assert.equal(req2.value.priorRounds[0].answers.length, 2);
+    assert.deepEqual(req2.value.priorRounds, [
+      {
+        round: 1,
+        revision: "rev-1",
+        findings: [makeFinding({ id: "F1" }), makeFinding({ id: "F2" })],
+        answers: r2Answers,
+      },
+    ]);
 
+    const r2NewFinding = makeFinding({
+      id: "F3",
+      severity: "blocking",
+      quote: "Added edge-case rule.\r\nNew spec clause.",
+    });
     const r2 = applyReview({
-      session: r1.value.session,
+      session: tr1.value.session,
       task: task2Crlf,
       policy,
       runnerBinding,
       answers: r2Answers,
       response: makeResponse({
-        findings: [
-          makeFinding({
-            id: "F3",
-            severity: "blocking",
-            quote: "Added edge-case rule.\r\nNew spec clause.",
-          }),
-        ],
+        findings: [r2NewFinding],
         resolutions: [
           makeResolution({ findingId: "F1", status: "upheld", note: "Still incomplete." }),
           makeResolution({ findingId: "F2", status: "withdrawn", note: "Covered by spec." }),
@@ -339,12 +463,41 @@ describe("pure readiness dialogue core", () => {
     );
 
     const r3Answers = [
-      makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Added edge-case rule." } }),
+      makeAnswer({
+        findingId: "F1",
+        explanation: "Round 3 updated explanation for F1.",
+        citation: { path: "task", quote: "Added edge-case rule." },
+      }),
       makeAnswer({
         findingId: "F3",
+        explanation: "Round 3 explanation for F3.",
         citation: { path: "docs/spec.md", quote: "New spec clause." },
       }),
     ];
+    const req3 = prepareReview({
+      session: r2.value.session,
+      task: task2Crlf,
+      policy,
+      runnerBinding,
+      answers: r3Answers,
+    });
+    assert.equal(req3.ok, true);
+    assert.equal(validateChallengerRequest(req3.value).ok, true);
+    assert.deepEqual(req3.value.priorRounds, [
+      {
+        round: 1,
+        revision: "rev-1",
+        findings: [makeFinding({ id: "F1" }), makeFinding({ id: "F2" })],
+        answers: r2Answers,
+      },
+      {
+        round: 2,
+        revision: "rev-2",
+        findings: [r2NewFinding],
+        answers: r3Answers,
+      },
+    ]);
+
     const r3 = applyReview({
       session: r2.value.session,
       task: task2Crlf,
@@ -378,7 +531,7 @@ describe("pure readiness dialogue core", () => {
 
     // human-decision answer disposition -> needs-input even if resolutions clear blockers
     const humanAnsRes = applyReview({
-      session: r1.value.session,
+      session: tr1.value.session,
       task: task2Crlf,
       policy,
       runnerBinding,
@@ -409,63 +562,138 @@ describe("pure readiness dialogue core", () => {
     assert.equal(max1Res.value.openBlockers.length, 1);
   });
 
-  it("passes priorAssessments through unchanged via validateSession and never mutates frozen inputs", () => {
-    const prior = [{ assessmentId: "a0", revision: "rev-0", verdict: "needs-input" }];
-    const frozenInput = deepFreeze({
-      id: "s-frozen",
+  it("validates priorAssessments, defaults null priorAssessments to [], and returns deeply independent copies across all functions", () => {
+    const nullPriorRes = createSession({
+      id: "s-null-prior",
       assessmentId: "a1",
       task: makeTask(),
       runnerBinding: makeBinding(),
-      priorAssessments: prior,
+      priorAssessments: null,
     });
-    const created = createSession(frozenInput);
+    assert.equal(nullPriorRes.ok, true);
+    assert.deepEqual(nullPriorRes.value.priorAssessments, []);
+
+    assertRefusal(
+      createSession({
+        id: "s-bad-prior",
+        assessmentId: "a1",
+        task: makeTask(),
+        runnerBinding: makeBinding(),
+        priorAssessments: [{ assessmentId: "a0", revision: "rev-0", verdict: "bogus" }],
+      }),
+      "INVALID_VALUE",
+    );
+    assertRefusal(
+      createSession({
+        id: "s-bad-prior-2",
+        assessmentId: "a1",
+        task: makeTask(),
+        runnerBinding: makeBinding(),
+        priorAssessments: [{ assessmentId: "a0", revision: "rev-0", verdict: "ready", extra: 1 }],
+      }),
+      "UNKNOWN_PROPERTY",
+    );
+
+    // Frozen input non-mutation
+    const prior = [{ assessmentId: "a0", revision: "rev-0", verdict: "needs-input" }];
+    const frozenCreated = createSession(
+      deepFreeze({
+        id: "s-frozen",
+        assessmentId: "a1",
+        task: makeTask(),
+        runnerBinding: makeBinding(),
+        priorAssessments: prior,
+      }),
+    );
+    assert.equal(frozenCreated.ok, true);
+    assert.deepEqual(frozenCreated.value.priorAssessments, prior);
+    assert.equal(validateSession(frozenCreated.value).ok, true);
+
+    // Two-way deep independence across createSession, prepareReview, applyReview
+    const mutTask = makeTask();
+    const mutBinding = makeBinding();
+    const mutPrior = [{ assessmentId: "a0", revision: "rev-0", verdict: "needs-input" }];
+    const created = createSession({
+      id: "s-indep",
+      assessmentId: "a1",
+      task: mutTask,
+      runnerBinding: mutBinding,
+      priorAssessments: mutPrior,
+    });
     assert.equal(created.ok, true);
-    assert.deepEqual(created.value.priorAssessments, prior);
-    assert.notEqual(created.value.priorAssessments, prior);
-    assert.equal(validateSession(created.value).ok, true);
+    mutTask.contextFiles[0].content = "mutated-task";
+    mutBinding.identityDigest = DIGEST_B;
+    mutPrior[0].verdict = "failed";
+    assert.equal(created.value.runnerBinding.identityDigest, DIGEST_A);
+    assert.equal(created.value.priorAssessments[0].verdict, "needs-input");
 
-    const frozenPrepInput = deepFreeze({
+    const mutPolicy = makePolicy();
+    const freshTask1 = makeTask();
+    const freshBinding = makeBinding();
+    const mutResp1 = makeResponse({ findings: [makeFinding({ id: "F1" })] });
+    const app1 = applyReview({
       session: created.value,
-      task: makeTask(),
-      policy: makePolicy(),
-      runnerBinding: makeBinding(),
+      task: freshTask1,
+      policy: mutPolicy,
+      runnerBinding: freshBinding,
+      response: mutResp1,
     });
-    const prep = prepareReview(frozenPrepInput);
-    assert.equal(prep.ok, true);
+    assert.equal(app1.ok, true);
+    freshTask1.contextFiles[0].content = "mutated-after-apply";
+    mutResp1.findings[0].quote = "mutated-finding";
+    assert.equal(app1.value.session.rounds[0].taskSnapshot.contextFiles[0].content, "Spec line A\nSpec line B");
+    assert.equal(app1.value.session.rounds[0].findings[0].quote, "Line one of body.");
+    assert.equal(app1.value.openBlockers[0].quote, "Line one of body.");
+    app1.value.openBlockers[0].quote = "mutated-open-blocker";
+    assert.equal(app1.value.session.rounds[0].findings[0].quote, "Line one of body.");
 
-    const frozenApplyInput = deepFreeze({
-      session: created.value,
-      task: makeTask(),
-      policy: makePolicy(),
-      runnerBinding: makeBinding(),
-      response: makeResponse({ findings: [makeFinding()] }),
+    const mutTask2 = makeTask({ revision: "rev-2", body: "Line one of body.\nAdded edge-case rule." });
+    const mutAnswers = [makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Added edge-case rule." } })];
+    const prep2 = prepareReview({
+      session: app1.value.session,
+      task: mutTask2,
+      policy: mutPolicy,
+      runnerBinding: freshBinding,
+      answers: mutAnswers,
     });
-    const applied = applyReview(frozenApplyInput);
-    assert.equal(applied.ok, true);
-    assert.notEqual(applied.value.session, created.value);
-    assert.notEqual(applied.value.openBlockers[0], applied.value.session.rounds[0].findings[0]);
+    assert.equal(prep2.ok, true);
+    mutTask2.contextFiles[0].content = "mutated-after-prep";
+    mutPolicy.rules.push("mutated-rule");
+    mutAnswers[0].citation.quote = "mutated-citation";
+    assert.equal(prep2.value.task.contextFiles[0].content, "Spec line A\nSpec line B");
+    assert.deepEqual(prep2.value.policyRules, ["Every finding must cite evidence."]);
+    assert.equal(prep2.value.priorRounds[0].answers[0].citation.quote, "Added edge-case rule.");
+    assert.notEqual(prep2.value.priorRounds[0].findings[0], app1.value.session.rounds[0].findings[0]);
   });
 
-  it("enforces all refusal error codes, history invariants, citation checks, and disallowed new blockers", () => {
+  it("enforces all refusal error codes, history invariants, citation checks, precedence, and disallowed new blockers", () => {
     const task1 = makeTask();
     const policy = makePolicy({ maxRounds: 3 });
     const runnerBinding = makeBinding();
     const session = createSession({ id: "s1", assessmentId: "a1", task: task1, runnerBinding }).value;
 
-    // Input wrapper checks: UNKNOWN_PROPERTY, MISSING_FIELD, accessor INVALID_TYPE, hostile Proxy catch-all
-    assert.equal(
-      createSession({ id: "s", assessmentId: "a", task: task1, runnerBinding, extra: 1 }).code,
+    // Input wrapper checks: UNKNOWN_PROPERTY, MISSING_FIELD, accessor INVALID_TYPE (without invoking getter), hostile Proxy catch-all
+    assertRefusal(
+      createSession({ id: "s", assessmentId: "a", task: task1, runnerBinding, extra: 1 }),
       "UNKNOWN_PROPERTY",
     );
-    assert.equal(createSession({ assessmentId: "a", task: task1, runnerBinding }).code, "MISSING_FIELD");
+    assertRefusal(
+      createSession({ assessmentId: "a", task: task1, runnerBinding }),
+      "MISSING_FIELD",
+    );
+    let getterCalled = false;
     const accessorInput = { session, task: task1, policy, runnerBinding };
     Object.defineProperty(accessorInput, "task", {
       enumerable: true,
       get() {
+        getterCalled = true;
         throw new Error("should not run");
       },
     });
-    assert.equal(prepareReview(accessorInput).code, "INVALID_TYPE");
+    const accessorRes = prepareReview(accessorInput);
+    assertRefusal(accessorRes, "INVALID_TYPE");
+    assert.equal(getterCalled, false);
+    assert.match(accessorRes.message, /accessor/);
 
     const hostileProxy = new Proxy(
       {},
@@ -475,14 +703,13 @@ describe("pure readiness dialogue core", () => {
         },
       },
     );
-    const catchRes = applyReview(hostileProxy);
-    assert.deepEqual(catchRes, {
+    assert.deepEqual(applyReview(hostileProxy), {
       ok: false,
       code: "INVALID_TYPE",
       message: "unexpected input error",
     });
 
-    // SESSION_TERMINAL
+    // SESSION_TERMINAL for both "ready" and "needs-input" sessions
     const readySession = applyReview({
       session,
       task: task1,
@@ -490,41 +717,64 @@ describe("pure readiness dialogue core", () => {
       runnerBinding,
       response: makeResponse(),
     }).value.session;
-    assert.equal(
-      prepareReview({ session: readySession, task: task1, policy, runnerBinding }).code,
+    assertRefusal(
+      prepareReview({ session: readySession, task: task1, policy, runnerBinding }),
       "SESSION_TERMINAL",
     );
-    assert.equal(
+    assertRefusal(
       applyReview({
         session: readySession,
         task: task1,
         policy,
         runnerBinding,
         response: makeResponse(),
-      }).code,
+      }),
+      "SESSION_TERMINAL",
+    );
+
+    const needsInputSession = applyReview({
+      session,
+      task: task1,
+      policy: makePolicy({ maxRounds: 1 }),
+      runnerBinding,
+      response: makeResponse({ findings: [makeFinding({ id: "NI1" })] }),
+    }).value.session;
+    assert.equal(needsInputSession.verdict, "needs-input");
+    assertRefusal(
+      prepareReview({ session: needsInputSession, task: task1, policy, runnerBinding }),
+      "SESSION_TERMINAL",
+    );
+    assertRefusal(
+      applyReview({
+        session: needsInputSession,
+        task: task1,
+        policy,
+        runnerBinding,
+        response: makeResponse(),
+      }),
       "SESSION_TERMINAL",
     );
 
     // RUNNER_BINDING_MISMATCH
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session,
         task: task1,
         policy,
         runnerBinding: makeBinding({ identityDigest: DIGEST_B }),
-      }).code,
+      }),
       "RUNNER_BINDING_MISMATCH",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session,
         task: task1,
         policy,
         runnerBinding: makeBinding({ type: "http" }),
-      }).code,
+      }),
       "RUNNER_BINDING_MISMATCH",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session,
         task: task1,
@@ -537,18 +787,18 @@ describe("pure readiness dialogue core", () => {
           },
         }),
         runnerBinding,
-      }).code,
+      }),
       "RUNNER_BINDING_MISMATCH",
     );
 
     // TASK_ID_MISMATCH
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session,
         task: makeTask({ id: "other-task" }),
         policy,
         runnerBinding,
-      }).code,
+      }),
       "TASK_ID_MISMATCH",
     );
 
@@ -563,32 +813,30 @@ describe("pure readiness dialogue core", () => {
 
     // All 7 INVALID_SESSION_HISTORY conditions
     // (1) non-contiguous rounds
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: { ...r1Session, rounds: [{ ...r1Session.rounds[0], round: 2 }] },
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
     // (2) taskSnapshot.id !== session.taskId
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: {
           ...r1Session,
-          rounds: [
-            { ...r1Session.rounds[0], taskSnapshot: makeTask({ id: "wrong-id" }) },
-          ],
+          rounds: [{ ...r1Session.rounds[0], taskSnapshot: makeTask({ id: "wrong-id" }) }],
         },
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
     // (3) r.revision !== r.taskSnapshot.revision
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: {
           ...r1Session,
@@ -597,11 +845,11 @@ describe("pure readiness dialogue core", () => {
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
     // (4) non-empty answers or resolutions in round 1
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: {
           ...r1Session,
@@ -610,10 +858,10 @@ describe("pure readiness dialogue core", () => {
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: {
           ...r1Session,
@@ -622,22 +870,47 @@ describe("pure readiness dialogue core", () => {
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
-    // (5) duplicate Finding.id within/across rounds
-    assert.equal(
+    // (5) duplicate Finding.id within Round 1 AND across rounds (Round 2 reusing Round 1's F1)
+    assertRefusal(
       prepareReview({
         session: {
           ...r1Session,
           rounds: [
-            { ...r1Session.rounds[0], findings: [makeFinding({ id: "F1" }), makeFinding({ id: "F1" })] },
+            {
+              ...r1Session.rounds[0],
+              findings: [makeFinding({ id: "F1" }), makeFinding({ id: "F1" })],
+            },
           ],
         },
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
+      "INVALID_SESSION_HISTORY",
+    );
+    assertRefusal(
+      prepareReview({
+        session: {
+          ...r1Session,
+          rounds: [
+            r1Session.rounds[0],
+            {
+              round: 2,
+              revision: "rev-1",
+              taskSnapshot: task1,
+              findings: [makeFinding({ id: "F1", severity: "advisory" })],
+              answers: [makeAnswer({ findingId: "F1" })],
+              resolutions: [makeResolution({ findingId: "F1", status: "upheld" })],
+            },
+          ],
+        },
+        task: task1,
+        policy,
+        runnerBinding,
+      }),
       "INVALID_SESSION_HISTORY",
     );
     // (6) missing / duplicate / unknown resolution coverage in round 2
@@ -648,31 +921,37 @@ describe("pure readiness dialogue core", () => {
       findings: [],
       answers: [makeAnswer({ findingId: "F1" })],
     };
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: { ...r1Session, rounds: [r1Session.rounds[0], { ...badR2Base, resolutions: [] }] },
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: {
           ...r1Session,
           rounds: [
             r1Session.rounds[0],
-            { ...badR2Base, resolutions: [makeResolution({ findingId: "F1" }), makeResolution({ findingId: "F1" })] },
+            {
+              ...badR2Base,
+              resolutions: [
+                makeResolution({ findingId: "F1" }),
+                makeResolution({ findingId: "F1" }),
+              ],
+            },
           ],
         },
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: {
           ...r1Session,
@@ -684,128 +963,136 @@ describe("pure readiness dialogue core", () => {
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
     // (7) session.revision !== lastRound.revision
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: { ...r1Session, revision: "rev-stale" },
         task: task1,
         policy,
         runnerBinding,
-      }).code,
+      }),
       "INVALID_SESSION_HISTORY",
     );
 
     // MAX_ROUNDS_EXCEEDED via smaller policy.maxRounds
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: r1Session,
         task: task1,
         policy: makePolicy({ maxRounds: 1 }),
         runnerBinding,
-        answers: [makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } })],
-      }).code,
+        answers: [
+          makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } }),
+        ],
+      }),
       "MAX_ROUNDS_EXCEEDED",
     );
 
-    // UNEXPECTED_ANSWERS, DUPLICATE_ANSWER, UNKNOWN_FINDING_ID, MISSING_ANSWER
-    assert.equal(
+    // UNEXPECTED_ANSWERS, DUPLICATE_ANSWER (including precedence over UNKNOWN_FINDING_ID), UNKNOWN_FINDING_ID, MISSING_ANSWER
+    assertRefusal(
       prepareReview({
         session,
         task: task1,
         policy,
         runnerBinding,
-        answers: [makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } })],
-      }).code,
+        answers: [
+          makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } }),
+        ],
+      }),
       "UNEXPECTED_ANSWERS",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: r1Session,
         task: task1,
         policy,
         runnerBinding,
         answers: [
-          makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } }),
-          makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } }),
+          makeAnswer({ findingId: "F99", citation: { path: "task", quote: "Line one of body." } }),
+          makeAnswer({ findingId: "F99", citation: { path: "task", quote: "Line one of body." } }),
         ],
-      }).code,
+      }),
       "DUPLICATE_ANSWER",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: r1Session,
         task: task1,
         policy,
         runnerBinding,
-        answers: [makeAnswer({ findingId: "F99", citation: { path: "task", quote: "Line one of body." } })],
-      }).code,
+        answers: [
+          makeAnswer({ findingId: "F99", citation: { path: "task", quote: "Line one of body." } }),
+        ],
+      }),
       "UNKNOWN_FINDING_ID",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: r1Session,
         task: task1,
         policy,
         runnerBinding,
         answers: [],
-      }).code,
+      }),
       "MISSING_ANSWER",
     );
 
     // UNRESOLVABLE_CITATION (missing file, absent from task, stale quote from prior revision)
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: r1Session,
         task: task1,
         policy,
         runnerBinding,
         answers: [makeAnswer({ findingId: "F1", citation: { path: "missing.md", quote: "x" } })],
-      }).code,
+      }),
       "UNRESOLVABLE_CITATION",
     );
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: r1Session,
         task: task1,
         policy,
         runnerBinding,
         answers: [makeAnswer({ findingId: "F1", citation: { path: "task", quote: "not present" } })],
-      }).code,
+      }),
       "UNRESOLVABLE_CITATION",
     );
     const task2Updated = makeTask({
       revision: "rev-2",
       body: "Completely rewritten body.",
     });
-    assert.equal(
+    assertRefusal(
       prepareReview({
         session: r1Session,
         task: task2Updated,
         policy,
         runnerBinding,
-        answers: [makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } })],
-      }).code,
+        answers: [
+          makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } }),
+        ],
+      }),
       "UNRESOLVABLE_CITATION",
     );
 
-    // Response errors: DUPLICATE_FINDING_ID (within + across rounds), DUPLICATE_RESOLUTION, UNKNOWN_FINDING_ID, MISSING_RESOLUTION
-    assert.equal(
+    // Response errors: DUPLICATE_FINDING_ID (within + across rounds), DUPLICATE_RESOLUTION (precedence over UNKNOWN_FINDING_ID), UNKNOWN_FINDING_ID (Round 1 + follow-up), MISSING_RESOLUTION
+    assertRefusal(
       applyReview({
         session,
         task: task1,
         policy,
         runnerBinding,
         response: makeResponse({ findings: [makeFinding({ id: "D1" }), makeFinding({ id: "D1" })] }),
-      }).code,
+      }),
       "DUPLICATE_FINDING_ID",
     );
     const validR2Ans = [
       makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Completely rewritten body." } }),
     ];
-    assert.equal(
+    assertRefusal(
       applyReview({
         session: r1Session,
         task: task2Updated,
@@ -816,20 +1103,20 @@ describe("pure readiness dialogue core", () => {
           findings: [makeFinding({ id: "F1", severity: "advisory" })],
           resolutions: [makeResolution({ findingId: "F1" })],
         }),
-      }).code,
+      }),
       "DUPLICATE_FINDING_ID",
     );
-    assert.equal(
+    assertRefusal(
       applyReview({
         session,
         task: task1,
         policy,
         runnerBinding,
         response: makeResponse({ resolutions: [makeResolution({ findingId: "F1" })] }),
-      }).code,
+      }),
       "UNKNOWN_FINDING_ID",
     );
-    assert.equal(
+    assertRefusal(
       applyReview({
         session: r1Session,
         task: task2Updated,
@@ -839,13 +1126,29 @@ describe("pure readiness dialogue core", () => {
         response: makeResponse({
           resolutions: [
             makeResolution({ findingId: "F1" }),
-            makeResolution({ findingId: "F1" }),
+            makeResolution({ findingId: "F999" }),
           ],
         }),
-      }).code,
+      }),
+      "UNKNOWN_FINDING_ID",
+    );
+    assertRefusal(
+      applyReview({
+        session: r1Session,
+        task: task2Updated,
+        policy,
+        runnerBinding,
+        answers: validR2Ans,
+        response: makeResponse({
+          resolutions: [
+            makeResolution({ findingId: "F999" }),
+            makeResolution({ findingId: "F999" }),
+          ],
+        }),
+      }),
       "DUPLICATE_RESOLUTION",
     );
-    assert.equal(
+    assertRefusal(
       applyReview({
         session: r1Session,
         task: task2Updated,
@@ -853,48 +1156,52 @@ describe("pure readiness dialogue core", () => {
         runnerBinding,
         answers: validR2Ans,
         response: makeResponse({ resolutions: [] }),
-      }).code,
+      }),
       "MISSING_RESOLUTION",
     );
 
     // DISALLOWED_NEW_BLOCKER: quoting unchanged text or when changedText is empty
-    const disallowedUnchanged = applyReview({
-      session: r1Session,
-      task: task2Updated,
-      policy,
-      runnerBinding,
-      answers: validR2Ans,
-      response: makeResponse({
-        findings: [makeFinding({ id: "F2", severity: "blocking", quote: "Implement readiness core" })],
-        resolutions: [makeResolution({ findingId: "F1" })],
+    assertRefusal(
+      applyReview({
+        session: r1Session,
+        task: task2Updated,
+        policy,
+        runnerBinding,
+        answers: validR2Ans,
+        response: makeResponse({
+          findings: [makeFinding({ id: "F2", severity: "blocking", quote: "Implement readiness core" })],
+          resolutions: [makeResolution({ findingId: "F1" })],
+        }),
       }),
-    });
-    assert.equal(disallowedUnchanged.ok, false);
-    assert.equal(disallowedUnchanged.code, "DISALLOWED_NEW_BLOCKER");
-
-    const disallowedEmptyDiff = applyReview({
-      session: r1Session,
-      task: task1,
-      policy,
-      runnerBinding,
-      answers: [makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } })],
-      response: makeResponse({
-        findings: [makeFinding({ id: "F2", severity: "blocking", quote: "Line one of body." })],
-        resolutions: [makeResolution({ findingId: "F1" })],
+      "DISALLOWED_NEW_BLOCKER",
+    );
+    assertRefusal(
+      applyReview({
+        session: r1Session,
+        task: task1,
+        policy,
+        runnerBinding,
+        answers: [
+          makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Line one of body." } }),
+        ],
+        response: makeResponse({
+          findings: [makeFinding({ id: "F2", severity: "blocking", quote: "Line one of body." })],
+          resolutions: [makeResolution({ findingId: "F1" })],
+        }),
       }),
-    });
-    assert.equal(disallowedEmptyDiff.ok, false);
-    assert.equal(disallowedEmptyDiff.code, "DISALLOWED_NEW_BLOCKER");
+      "DISALLOWED_NEW_BLOCKER",
+    );
 
     // Malformed ChallengerResponse passes through schema error code, never produces "ready"
-    const malformed = applyReview({
-      session,
-      task: task1,
-      policy,
-      runnerBinding,
-      response: { version: 1, summary: "bad", findings: [], resolutions: [], extra: true },
-    });
-    assert.equal(malformed.ok, false);
-    assert.equal(malformed.code, "UNKNOWN_PROPERTY");
+    assertRefusal(
+      applyReview({
+        session,
+        task: task1,
+        policy,
+        runnerBinding,
+        response: { version: 1, summary: "bad", findings: [], resolutions: [], extra: true },
+      }),
+      "UNKNOWN_PROPERTY",
+    );
   });
 });

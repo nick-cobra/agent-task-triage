@@ -231,13 +231,13 @@ function buildInstructions(round, priorOpenBlockers, seenFindingIds) {
     lines.push("Every finding id must be unique within this response.");
     lines.push("On round 1, resolutions must be an empty array [].");
   } else {
-    const avoidIds = Array.from(seenFindingIds).join(", ");
-    const openIds = priorOpenBlockers.map((f) => f.id).join(", ");
+    const avoidIds = JSON.stringify(Array.from(seenFindingIds));
+    const openIds = JSON.stringify(priorOpenBlockers.map((f) => f.id));
     lines.push(
-      `Every finding id must be unique and must not reuse any prior finding id (prior finding ids: ${avoidIds || "none"}).`,
+      `Every finding id must be unique and must not reuse any prior finding id (prior finding ids: ${avoidIds}).`,
     );
     lines.push(
-      `On round ${round}, resolutions must contain exactly one entry (resolved, upheld, or withdrawn) for every open blocking finding id (open blocker ids: ${openIds || "none"}).`,
+      `On round ${round}, resolutions must contain exactly one entry (resolved, upheld, or withdrawn) for every open blocking finding id (open blocker ids: ${openIds}).`,
     );
     lines.push(
       `On round ${round}, any new finding with severity "blocking" must quote text appearing verbatim in changedText.`,
@@ -426,6 +426,9 @@ function runPreChecks(input, allowedKeys, fnName, requireResponse) {
       return fail("DUPLICATE_ANSWER", `duplicate answer for findingId "${ans.findingId}"`);
     }
     seenAnswerIds.add(ans.findingId);
+  }
+  for (let i = 0; i < answers.length; i += 1) {
+    const ans = answers[i];
     if (!priorOpenIds.has(ans.findingId)) {
       return fail("UNKNOWN_FINDING_ID", `answer references unknown open blocker "${ans.findingId}"`);
     }
@@ -515,7 +518,7 @@ function createSessionInternal(input) {
     revision: taskRes.value.revision,
     runnerBinding: bindingRes.value,
     rounds: [],
-    priorAssessments: priorField.present ? priorField.value : [],
+    priorAssessments: priorField.present && priorField.value !== null ? priorField.value : [],
     verdict: "in-progress",
   });
 }
@@ -571,21 +574,26 @@ function applyReviewInternal(input) {
     newFindingIds.add(f.id);
   }
 
-  // 2. DUPLICATE_RESOLUTION & 3. UNKNOWN_FINDING_ID
-  const priorOpenIds = new Set(priorOpenBlockers.map((f) => f.id));
+  // 2. DUPLICATE_RESOLUTION
   const resStatusById = new Map();
   for (let i = 0; i < response.resolutions.length; i += 1) {
     const res = response.resolutions[i];
     if (resStatusById.has(res.findingId)) {
       return fail("DUPLICATE_RESOLUTION", `duplicate resolution for findingId "${res.findingId}"`);
     }
+    resStatusById.set(res.findingId, res.status);
+  }
+
+  // 3. UNKNOWN_FINDING_ID
+  const priorOpenIds = new Set(priorOpenBlockers.map((f) => f.id));
+  for (let i = 0; i < response.resolutions.length; i += 1) {
+    const res = response.resolutions[i];
     if (!priorOpenIds.has(res.findingId)) {
       return fail(
         "UNKNOWN_FINDING_ID",
         `resolution references unknown open blocker "${res.findingId}"`,
       );
     }
-    resStatusById.set(res.findingId, res.status);
   }
 
   // 4. MISSING_RESOLUTION
