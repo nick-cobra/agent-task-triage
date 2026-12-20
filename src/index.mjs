@@ -33,3 +33,13 @@ export {
   writeSession,
   writeSessionReport,
 } from "./store.mjs";
+
+export {
+  DEFAULT_KILL_GRACE_MS,
+  DEFAULT_MAX_OUTPUT_BYTES,
+  MAX_ERROR_EXCERPT_CHARS,
+  computeRunnerBinding,
+  redactSecrets,
+} from "./runners/shared.mjs";
+
+export { createCommandRunner } from "./runners/command.mjs";
