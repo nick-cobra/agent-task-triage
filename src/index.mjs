@@ -18,3 +18,10 @@ export {
   validateTaskSnapshot,
   validateVerdict,
 } from "./core/schemas.mjs";
+
+export {
+  CHALLENGER_RESPONSE_SCHEMA,
+  applyReview,
+  createSession,
+  prepareReview,
+} from "./core/dialogue.mjs";
