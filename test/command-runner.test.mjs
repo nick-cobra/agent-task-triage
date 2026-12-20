@@ -200,7 +200,18 @@ describe("shared runner helpers and external-command runner", () => {
       );
       assert.equal(runnerRes.ok, true);
 
-      const res = await runnerRes.value.run(makeRequest());
+      const prevV8Cov = process.env.NODE_V8_COVERAGE;
+      process.env.NODE_V8_COVERAGE = "/tmp/ambient-v8-cov";
+      let res;
+      try {
+        res = await runnerRes.value.run(makeRequest());
+      } finally {
+        if (prevV8Cov === undefined) {
+          delete process.env.NODE_V8_COVERAGE;
+        } else {
+          process.env.NODE_V8_COVERAGE = prevV8Cov;
+        }
+      }
       assert.equal(res.ok, true);
       const parsedSummary = JSON.parse(res.value.summary);
       assert.equal(parsedSummary.round, 1);
@@ -211,14 +222,17 @@ describe("shared runner helpers and external-command runner", () => {
         secret: "super-secret-token-999",
       });
 
-      // Multiple secret occurrences inside retained excerpt AND one straddling the 512-char boundary
+      // Multiple secret occurrences: one crossing raw index 512 (proving redaction runs before truncation)
+      // and one crossing redacted index 512 (ending in truncated "[REDA" with zero secret prefix).
       const secret = "TOP_SECRET_VALUE_1234567890";
       const leakStub = path.join(tmp, "leak-stub.cjs");
       await writeFile(
         leakStub,
         `
         const s = process.env.MY_SECRET;
-        const msg = "first=" + s + " second=" + s + " " + "x".repeat(470) + s + " tail";
+        // Raw prefix: "first=" (6) + s (27) + " second=" (8) + s (27) + " " (1) + 435 x's = 504 -> 3rd s crosses raw 512!
+        // Redacted prefix: 35 + 435 + 10 ("[REDACTED]") + 27 y's = 507 -> 4th s becomes "[REDACTED]" at 507..517 -> truncated at 512 to "[REDA".
+        const msg = "first=" + s + " second=" + s + " " + "x".repeat(435) + s + "y".repeat(27) + s + " tail";
         process.stderr.write(msg);
         process.exitCode = 2;
         `,
@@ -237,10 +251,13 @@ describe("shared runner helpers and external-command runner", () => {
       assert.equal(leakRes.ok, false);
       assert.equal(leakRes.code, "RUNNER_FAILED");
       assert.equal(leakRes.message.includes(secret), false);
-      assert.equal(leakRes.message.includes("TOP_SECRET_VALUE"), false);
+      assert.equal(leakRes.message.includes("TOP_SECR"), false);
       const excerpt = leakRes.message.replace(/^command failed with exit code 2: /, "");
-      assert.equal(excerpt.length <= MAX_ERROR_EXCERPT_CHARS, true);
-      assert.equal(excerpt.startsWith("first=[REDACTED] second=[REDACTED] "), true);
+      assert.equal(excerpt.length, MAX_ERROR_EXCERPT_CHARS);
+      assert.equal(
+        excerpt,
+        `first=[REDACTED] second=[REDACTED] ${"x".repeat(435)}[REDACTED]${"y".repeat(27)}[REDA`,
+      );
     });
   });
 
@@ -349,7 +366,7 @@ describe("shared runner helpers and external-command runner", () => {
       assert.equal(spawnErrRes.ok, false);
       assert.equal(spawnErrRes.code, "RUNNER_SPAWN_ERROR");
 
-      // Pre-aborted signal does not spawn child (dedicated marker check)
+      // Pre-aborted signal settles in microtask before setImmediate and does not spawn child
       const preAbortStub = path.join(tmp, "preabort.cjs");
       await writeFile(
         preAbortStub,
@@ -358,13 +375,20 @@ describe("shared runner helpers and external-command runner", () => {
       );
       const preAbort = new AbortController();
       preAbort.abort();
+      let immediateFired = false;
+      const imm = setImmediate(() => {
+        immediateFired = true;
+      });
       const preAbortRes = await createCommandRunner({
         type: "command",
         executable: process.execPath,
         args: [preAbortStub],
       }).value.run(makeRequest(), { signal: preAbort.signal });
+      clearImmediate(imm);
+      assert.equal(immediateFired, false);
       assert.equal(preAbortRes.ok, false);
       assert.equal(preAbortRes.code, "RUNNER_ABORTED");
+      assert.match(preAbortRes.message, /before start/);
       await assert.rejects(() => readFile(preAbortMarker), { code: "ENOENT" });
 
       // Mid-flight AbortSignal works even if an earlier listener calls stopImmediatePropagation()
