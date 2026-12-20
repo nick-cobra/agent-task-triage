@@ -168,7 +168,10 @@ const COMPUTED_BRACKET_RE = new RegExp(
 );
 const ALLOWED_NUMERIC_INDEX_RE =
   /^\s*(?:[0-9]+|i|j|index\s*\+\s*1|[A-Za-z0-9_.]+\.length\s*-\s*1|\$\{(?:i|index)\})\s*$/;
-const LOOP_INDEX_DECL_RE = /\b(?:let|const|var)\s+(i|j)\s*=\s*([^;,\n]+)/g;
+const INDEX_ASSIGN_RE =
+  /\b(i|j|index)\s*(?:(?<!=)=(?!=)|\+=|-=|\*=|\/=|%=|\?\?=|\|\|=|&&=)\s*([^;,\n)]+)/g;
+const INDEX_DESTRUCTURE_ASSIGN_RE =
+  /(?<![A-Za-z0-9_$)\]}])(?:\[|\{)[^\]}\n;]*\b(?:i|j|index)\b[^\]}\n;]*(?:\]|\})\s*(?<![=!<>])=(?![=>])/;
 
 function findCorePurityViolations(source) {
   const views = [
@@ -190,9 +193,24 @@ function findCorePurityViolations(source) {
         violations.push(`disallowed computed bracket access "[${expr}]"`);
       }
     }
-    for (const match of view.matchAll(LOOP_INDEX_DECL_RE)) {
-      if (!/^[0-9]+$/.test(match[2].trim())) {
-        violations.push(`non-numeric index variable "${match[1]}" initializer "${match[2].trim()}"`);
+    if (INDEX_DESTRUCTURE_ASSIGN_RE.test(view)) {
+      violations.push("disallowed destructuring assignment to index variable");
+    }
+    for (const match of view.matchAll(INDEX_ASSIGN_RE)) {
+      const name = match[1];
+      const rhs = match[2].trim();
+      const before = view.slice(Math.max(0, match.index - 16), match.index);
+      const isForInit =
+        (name === "i" || name === "j") &&
+        /for\s*\(\s*let\s+$/.test(before) &&
+        match[0].includes("=") &&
+        !match[0].includes("+=") &&
+        rhs === "0";
+      const isStepInc =
+        (name === "i" || name === "j") &&
+        new RegExp(`^${name}\\s*\\+=\\s*1$`).test(match[0].trim());
+      if (!isForInit && !isStepInc) {
+        violations.push(`disallowed assignment to index variable "${match[0].trim()}"`);
       }
     }
     for (const forbidden of [
@@ -277,6 +295,8 @@ describe("pure readiness dialogue core", () => {
       "const f = root[`fet${'ch'.trim()}`]; f('https://x');",
       "const a = `con${'structor'.trim()}`, b = `fet${'ch'.trim()}`; const F = ({})[a][a]; const g = F('return this')(); const f = g[b]; f('https://x');",
       "const i = 'fetch'; const f = root[i]; f('https://x');",
+      "let i=0;i=['con','structor'].join('');const F=({})[i][i];i=['fet','ch'].join('');const f=F('return this')()[i];f('https://x');",
+      "let i = 0; [i] = ['fetch']; const f = root[i]; f('https://x');",
       "root[buildKey()]('https://x')",
       "root[`fet${'ch'}`]('https://x')",
       "const { 'fetch': f } = global; f('x');",
