@@ -135,10 +135,11 @@ function decodeEscapesPreservingLines(source) {
 function foldStringConcatenations(source) {
   let prev;
   let curr = source;
+  const parenLiteralRe = /\(\s*(["'])([^"'\\\r\n]*)\1\s*\)/g;
   const concatRe = /(["'])([^"'\\\r\n]*)\1\s*\+\s*(["'])([^"'\\\r\n]*)\3/g;
   do {
     prev = curr;
-    curr = curr.replace(concatRe, '"$2$4"');
+    curr = curr.replace(parenLiteralRe, '"$2"').replace(concatRe, '"$2$4"');
   } while (curr !== prev);
   return curr;
 }
@@ -169,6 +170,8 @@ function findCorePurityViolations(source) {
       /\brequire\b/,
       /\bglobalThis\b/,
       /\bglobal\b/,
+      /\bFunction\b/,
+      /\beval\b/,
     ]) {
       if (forbidden.test(view)) {
         violations.push(`forbidden reference ${forbidden}`);
@@ -231,6 +234,8 @@ describe("pure readiness dialogue core", () => {
       "global[('fetch')]('x')",
       "global['fet' + 'ch']('x')",
       "root['fet' + 'ch']('x')",
+      "root['fet' + ('ch')]('https://x')",
+      "Function('return this')()['fet' + ('ch')]('https://x')",
       "const { 'fetch': f } = global; f('x');",
       "global['\\u0066etch']('x')",
       "global['\\x66etch']('x')",
