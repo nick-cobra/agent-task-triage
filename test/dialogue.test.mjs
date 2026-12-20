@@ -125,10 +125,78 @@ function isLineTerminator(ch) {
   return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
 }
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "yield",
+  "await",
+  "else",
+]);
+
+function canStartRegex(prevToken) {
+  if (!prevToken) return true;
+  if (prevToken.type === "ident") return REGEX_PRECEDING_KEYWORDS.has(prevToken.value);
+  if (prevToken.type === "punct") {
+    return prevToken.value !== ")" && prevToken.value !== "]" && prevToken.value !== "}";
+  }
+  return false;
+}
+
+function readUnicodeEscape(source, start) {
+  if (source[start] !== "\\" || source[start + 1] !== "u") return null;
+  if (source[start + 2] === "{") {
+    const close = source.indexOf("}", start + 3);
+    if (close === -1) return null;
+    const hex = source.slice(start + 3, close);
+    if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
+    const cp = Number.parseInt(hex, 16);
+    if (cp > 0x10ffff) return null;
+    return { char: String.fromCodePoint(cp), nextIndex: close + 1 };
+  }
+  const hex = source.slice(start + 2, start + 6);
+  if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+  return { char: String.fromCharCode(Number.parseInt(hex, 16)), nextIndex: start + 6 };
+}
+
 function tokenizeJs(source) {
   const tokens = [];
+  const templateBraceStack = [];
   let i = 0;
   const len = source.length;
+
+  const scanTemplateChunk = () => {
+    let val = "";
+    while (i < len) {
+      const c = source[i];
+      if (c === "\\" && i + 1 < len) {
+        val += source[i + 1];
+        i += 2;
+        continue;
+      }
+      if (c === "`") {
+        i += 1;
+        tokens.push({ type: "string", value: val });
+        return;
+      }
+      if (c === "$" && source[i + 1] === "{") {
+        i += 2;
+        tokens.push({ type: "string", value: val });
+        templateBraceStack.push(0);
+        return;
+      }
+      val += c;
+      i += 1;
+    }
+    tokens.push({ type: "string", value: val });
+  };
+
   while (i < len) {
     const ch = source[i];
     const next = source[i + 1];
@@ -151,7 +219,32 @@ function tokenizeJs(source) {
       i += 2;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === "`") {
+    if (ch === "/" && canStartRegex(tokens[tokens.length - 1])) {
+      i += 1;
+      let inClass = false;
+      while (i < len) {
+        const c = source[i];
+        if (c === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (c === "[") {
+          inClass = true;
+        } else if (c === "]") {
+          inClass = false;
+        } else if (c === "/" && !inClass) {
+          i += 1;
+          while (i < len && /[a-z]/i.test(source[i])) i += 1;
+          break;
+        } else if (isLineTerminator(c)) {
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ type: "regex", value: "" });
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
       const quote = ch;
       let val = "";
       i += 1;
@@ -169,12 +262,47 @@ function tokenizeJs(source) {
       tokens.push({ type: "string", value: val });
       continue;
     }
-    if (/[A-Za-z_$]/.test(ch)) {
-      let ident = ch;
+    if (ch === "`") {
       i += 1;
-      while (i < len && /[A-Za-z0-9_$]/.test(source[i])) {
-        ident += source[i];
+      scanTemplateChunk();
+      continue;
+    }
+    if (ch === "{" && templateBraceStack.length > 0) {
+      templateBraceStack[templateBraceStack.length - 1] += 1;
+      tokens.push({ type: "punct", value: "{" });
+      i += 1;
+      continue;
+    }
+    if (ch === "}" && templateBraceStack.length > 0) {
+      if (templateBraceStack[templateBraceStack.length - 1] === 0) {
+        templateBraceStack.pop();
         i += 1;
+        scanTemplateChunk();
+        continue;
+      }
+      templateBraceStack[templateBraceStack.length - 1] -= 1;
+      tokens.push({ type: "punct", value: "}" });
+      i += 1;
+      continue;
+    }
+    const esc = ch === "\\" ? readUnicodeEscape(source, i) : null;
+    if (/[A-Za-z_$]/.test(ch) || (esc && /[A-Za-z_$]/.test(esc.char))) {
+      let ident = esc ? esc.char : ch;
+      i = esc ? esc.nextIndex : i + 1;
+      while (i < len) {
+        const c = source[i];
+        if (/[A-Za-z0-9_$]/.test(c)) {
+          ident += c;
+          i += 1;
+          continue;
+        }
+        const nextEsc = c === "\\" ? readUnicodeEscape(source, i) : null;
+        if (nextEsc && /[A-Za-z0-9_$]/.test(nextEsc.char)) {
+          ident += nextEsc.char;
+          i = nextEsc.nextIndex;
+          continue;
+        }
+        break;
       }
       tokens.push({ type: "ident", value: ident });
       continue;
@@ -185,13 +313,29 @@ function tokenizeJs(source) {
   return tokens;
 }
 
-const FORBIDDEN_CORE_IDENTS = new Set(["fetch", "process", "Date", "Math", "require"]);
+const FORBIDDEN_CORE_IDENTS = new Set([
+  "fetch",
+  "process",
+  "Date",
+  "Math",
+  "require",
+  "globalThis",
+]);
 
 function findCorePurityViolations(source) {
   const tokens = tokenizeJs(source);
   const violations = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
+    if (
+      tok.type === "punct" &&
+      tok.value === "[" &&
+      tokens[i + 1]?.type === "string" &&
+      FORBIDDEN_CORE_IDENTS.has(tokens[i + 1].value)
+    ) {
+      violations.push(`forbidden computed property "${tokens[i + 1].value}"`);
+      continue;
+    }
     if (tok.type !== "ident") continue;
 
     if (FORBIDDEN_CORE_IDENTS.has(tok.value)) {
@@ -264,6 +408,10 @@ describe("pure readiness dialogue core", () => {
       true,
     );
     assert.equal(
+      findCorePurityViolations("const r = /[//]/; fetch('x');").length > 0,
+      true,
+    );
+    assert.equal(
       findCorePurityViolations("// comment\rimport fs from 'node:fs';").length > 0,
       true,
     );
@@ -280,6 +428,14 @@ describe("pure readiness dialogue core", () => {
     assert.equal(findCorePurityViolations('await import("./x.mjs");').length > 0, true);
     assert.equal(findCorePurityViolations('await import/*comment*/("node:fs");').length > 0, true);
     assert.equal(findCorePurityViolations('await import // comment\n ("node:fs");').length > 0, true);
+    assert.equal(findCorePurityViolations("`${fetch('x')}`").length > 0, true);
+    assert.equal(findCorePurityViolations("`${import('node:fs')}`").length > 0, true);
+    assert.equal(findCorePurityViolations("`${`nested ${fetch('x')}`}`").length > 0, true);
+    assert.equal(findCorePurityViolations("\\u0066etch('x')").length > 0, true);
+    assert.equal(findCorePurityViolations("\\u{66}etch('x')").length > 0, true);
+    assert.equal(findCorePurityViolations("globalThis['fetch']('x')").length > 0, true);
+    assert.equal(findCorePurityViolations("globalThis['Date'].now()").length > 0, true);
+    assert.equal(findCorePurityViolations("root['fetch']('x')").length > 0, true);
     assert.equal(findCorePurityViolations("Date['now']()").length > 0, true);
     assert.equal(findCorePurityViolations("Date?.now()").length > 0, true);
     assert.equal(findCorePurityViolations("(Date).now()").length > 0, true);
