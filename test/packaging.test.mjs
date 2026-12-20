@@ -463,27 +463,53 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
           await writeFile(path.join(installDir, "policy-readme-cmd.json"), JSON.stringify(readmeCmdPolicy), "utf8");
 
           const readmeEnv = { ...isolatedEnv, TRIAGE_API_KEY: "fixture-dummy-key-123" };
-          const rCmd = await runAsync(
-            installedBin,
-            ["start", "--task", "task.md", "--policy", "policy-readme-cmd.json", "--session", "readme-cmd", "--json"],
-            { cwd: installDir, env: readmeEnv },
-          );
-          assert.equal(rCmd.code, 3, rCmd.stderr);
-          assert.equal(JSON.parse(rCmd.stdout).verdict, "needs-input");
 
-          let cliOut = "";
-          let cliErr = "";
-          const progRes = await installedPkg.runCli(
-            ["start", "--task", "task.md", "--policy", "policy-readme-http.json", "--json"],
-            {
-              cwd: installDir,
-              env: readmeEnv,
-              stdout: { write: (s) => ((cliOut += s), true) },
-              stderr: { write: (s) => ((cliErr += s), true) },
-            },
-          );
-          assert.equal(progRes.exitCode, 3, cliErr);
-          assert.equal(JSON.parse(cliOut).verdict, "needs-input");
+          // Run BOTH README policy blocks through the installed CLI binary
+          for (const [policyFile, sessId] of [
+            ["policy-readme-http.json", "readme-cli-http"],
+            ["policy-readme-cmd.json", "readme-cli-cmd"],
+          ]) {
+            const cliRun = await runAsync(
+              installedBin,
+              ["start", "--task", "task.md", "--policy", policyFile, "--session", sessId, "--json"],
+              { cwd: installDir, env: readmeEnv },
+            );
+            assert.equal(cliRun.code, 3, `${policyFile} CLI failed: ${cliRun.stderr}`);
+            assert.equal(JSON.parse(cliRun.stdout).verdict, "needs-input");
+          }
+
+          // Run BOTH README policy blocks through installedPkg.runCli
+          for (const [policyFile, sessId] of [
+            ["policy-readme-http.json", "readme-api-http"],
+            ["policy-readme-cmd.json", "readme-api-cmd"],
+          ]) {
+            let cliOut = "";
+            let cliErr = "";
+            const progRes = await installedPkg.runCli(
+              ["start", "--task", "task.md", "--policy", policyFile, "--session", sessId, "--json"],
+              {
+                cwd: installDir,
+                env: readmeEnv,
+                stdout: { write: (s) => ((cliOut += s), true) },
+                stderr: { write: (s) => ((cliErr += s), true) },
+              },
+            );
+            assert.equal(progRes.exitCode, 3, `${policyFile} runCli failed: ${cliErr}`);
+            assert.equal(progRes.verdict, "needs-input");
+            assert.equal(JSON.parse(cliOut).verdict, "needs-input");
+          }
+
+          // Verify README.md programmatic JS snippet verbatim (bare 'agent-task-triage' import + result.exitCode/result.verdict)
+          const jsMatch = readmeMd.match(/```js\r?\n([\s\S]*?)```/);
+          assert.ok(jsMatch, "README.md must include a js runCli example block");
+          await writeFile(path.join(installDir, "policy.json"), JSON.stringify(readmeHttpPolicy), "utf8");
+          await writeFile(path.join(installDir, "run-readme-snippet.mjs"), jsMatch[1], "utf8");
+          const snippetRun = await runAsync(process.execPath, ["run-readme-snippet.mjs"], {
+            cwd: installDir,
+            env: readmeEnv,
+          });
+          assert.equal(snippetRun.code, 0, snippetRun.stderr);
+          assert.match(snippetRun.stdout, /\b3 needs-input\b/);
         },
       );
 

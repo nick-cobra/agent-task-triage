@@ -21,7 +21,7 @@ Install from a packed preview tarball offline:
 npm install --offline --ignore-scripts ./agent-task-triage-0.1.0-preview.1.tgz
 ```
 
-Or install from the tagged GitHub release (once `v0.1.0-preview.1` is tagged):
+Or install from the tagged GitHub release (note: `v0.1.0-preview.1` is tagged on `main` post-merge):
 
 ```sh
 npm install github:nick-cobra/agent-task-triage#v0.1.0-preview.1
@@ -81,7 +81,11 @@ the bundled reference wrapper `node_modules/agent-task-triage/examples/http-comm
 }
 ```
 
-### 2. Run the triage workflow
+### 2. Create `task.md`, export your key, and run the triage workflow
+
+Before running `start`, create a minimal `task.md` (with a `# Heading` and task
+description), replace the placeholder `endpoint` and `model` in `policy.json`
+with your provider's values, and export `TRIAGE_API_KEY` in your shell.
 
 For local installs, run these commands via `npx agent-task-triage ...` or with
 `node_modules/.bin` on `PATH`:
@@ -157,6 +161,7 @@ instructions.
 - [ ] Install the packed tarball offline (`npm install --offline --ignore-scripts ./agent-task-triage-0.1.0-preview.1.tgz`) into a clean non-Git directory on Node 22.
 - [ ] Run `npx agent-task-triage --version` and confirm it prints `0.1.0-preview.1`.
 - [ ] Run a task through `start` -> `status` -> `inspect` -> `respond` -> `restart` using either a command policy or an OpenAI-compatible HTTP policy.
+- [ ] Run a live hosted-provider smoke test against a real OpenAI-compatible HTTP endpoint with an exported API key via **both** the direct `http` runner policy and the packaged `examples/http-command-wrapper.mjs` `command` policy, confirming exit code `0`, `2`, or `3`, `report.json` written, and zero secret values leaked in state or reports.
 - [ ] Confirm `report.json` and `report.txt` are created under `.agent-task-triage/sessions/<encoded>/` and contain zero raw API keys or configured secrets.
 - [ ] Confirm a runner failure or timeout exits `1` and leaves `session.json` unchanged.
 
