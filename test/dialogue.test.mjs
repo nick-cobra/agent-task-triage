@@ -121,40 +121,29 @@ function assertDeeplyFrozenTree(value, seen = new Set()) {
   }
 }
 
-function stripComments(source) {
-  let out = "";
+function isLineTerminator(ch) {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+function tokenizeJs(source) {
+  const tokens = [];
   let i = 0;
   const len = source.length;
   while (i < len) {
     const ch = source[i];
     const next = source[i + 1];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out += ch;
+    if (/\s/.test(ch) || isLineTerminator(ch)) {
       i += 1;
-      while (i < len) {
-        const c = source[i];
-        out += c;
-        if (c === "\\" && i + 1 < len) {
-          out += source[i + 1];
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (c === quote) break;
-      }
       continue;
     }
     if (ch === "/" && next === "/") {
-      out += " ";
       i += 2;
-      while (i < len && source[i] !== "\n") {
+      while (i < len && !isLineTerminator(source[i])) {
         i += 1;
       }
       continue;
     }
     if (ch === "/" && next === "*") {
-      out += " ";
       i += 2;
       while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
         i += 1;
@@ -162,41 +151,97 @@ function stripComments(source) {
       i += 2;
       continue;
     }
-    out += ch;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      let val = "";
+      i += 1;
+      while (i < len) {
+        const c = source[i];
+        if (c === "\\" && i + 1 < len) {
+          val += source[i + 1];
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+        val += c;
+      }
+      tokens.push({ type: "string", value: val });
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let ident = ch;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_$]/.test(source[i])) {
+        ident += source[i];
+        i += 1;
+      }
+      tokens.push({ type: "ident", value: ident });
+      continue;
+    }
+    tokens.push({ type: "punct", value: ch });
     i += 1;
   }
-  return out;
+  return tokens;
 }
 
+const FORBIDDEN_CORE_IDENTS = new Set(["fetch", "process", "Date", "Math", "require"]);
+
 function findCorePurityViolations(source) {
-  const cleaned = stripComments(source);
+  const tokens = tokenizeJs(source);
   const violations = [];
-  const staticSpecifiers = [
-    ...cleaned.matchAll(/\bimport\b[^;]*?\bfrom\s*["']([^"']+)["']/g),
-    ...cleaned.matchAll(/\bimport\s*["']([^"']+)["']/g),
-    ...cleaned.matchAll(/\bexport\b[^;]*?\bfrom\s*["']([^"']+)["']/g),
-  ];
-  for (const match of staticSpecifiers) {
-    if (!match[1].startsWith("./")) {
-      violations.push(`disallowed specifier "${match[1]}"`);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type !== "ident") continue;
+
+    if (FORBIDDEN_CORE_IDENTS.has(tok.value)) {
+      violations.push(`forbidden identifier "${tok.value}"`);
+      continue;
     }
-  }
-  if (/\bimport\s*\(/.test(cleaned)) {
-    violations.push("dynamic import()");
-  }
-  if (/\brequire\s*\(/.test(cleaned)) {
-    violations.push("require()");
-  }
-  for (const forbidden of [
-    /\bfetch\b/,
-    /\bprocess\b/,
-    /\bDate\s*(?:\?\.\s*|\.\s*)now\b/,
-    /\bDate\s*(?:\?\.\s*)?\[\s*["'`]now["'`]\s*\]/,
-    /\bMath\s*(?:\?\.\s*|\.\s*)random\b/,
-    /\bMath\s*(?:\?\.\s*)?\[\s*["'`]random["'`]\s*\]/,
-  ]) {
-    if (forbidden.test(cleaned)) {
-      violations.push(`forbidden reference ${forbidden}`);
+
+    if (tok.value === "import") {
+      const next = tokens[i + 1];
+      if (!next) continue;
+      if (next.type === "punct" && next.value === "(") {
+        violations.push("dynamic import()");
+        continue;
+      }
+      if (next.type === "string") {
+        if (!next.value.startsWith("./")) {
+          violations.push(`disallowed specifier "${next.value}"`);
+        }
+        continue;
+      }
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        if (tokens[j].type === "punct" && tokens[j].value === ";") break;
+        if (
+          tokens[j].type === "ident" &&
+          tokens[j].value === "from" &&
+          tokens[j + 1]?.type === "string"
+        ) {
+          if (!tokens[j + 1].value.startsWith("./")) {
+            violations.push(`disallowed specifier "${tokens[j + 1].value}"`);
+          }
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (tok.value === "export") {
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        if (tokens[j].type === "punct" && tokens[j].value === ";") break;
+        if (
+          tokens[j].type === "ident" &&
+          tokens[j].value === "from" &&
+          tokens[j + 1]?.type === "string"
+        ) {
+          if (!tokens[j + 1].value.startsWith("./")) {
+            violations.push(`disallowed specifier "${tokens[j + 1].value}"`);
+          }
+          break;
+        }
+      }
     }
   }
   return violations;
@@ -208,10 +253,26 @@ describe("pure readiness dialogue core", () => {
     assert.equal(findCorePurityViolations('import "node:fs";').length > 0, true);
     assert.equal(findCorePurityViolations('import fs from "node:fs";').length > 0, true);
     assert.equal(findCorePurityViolations("import{readFileSync}from'node:fs';").length > 0, true);
+    assert.equal(
+      findCorePurityViolations("import { 'semi;colon' as value } from 'pkg';").length > 0,
+      true,
+    );
     assert.equal(findCorePurityViolations('const x = 1; import "node:fs";').length > 0, true);
     assert.equal(findCorePurityViolations('const x = 1; import{a}from"pkg";').length > 0, true);
     assert.equal(
       findCorePurityViolations("const url = 'https://x'; import fs from 'node:fs';").length > 0,
+      true,
+    );
+    assert.equal(
+      findCorePurityViolations("// comment\rimport fs from 'node:fs';").length > 0,
+      true,
+    );
+    assert.equal(
+      findCorePurityViolations("// comment\u2028fetch('https://example.com');").length > 0,
+      true,
+    );
+    assert.equal(
+      findCorePurityViolations("// comment\u2029import 'node:path';").length > 0,
       true,
     );
     assert.equal(findCorePurityViolations('import pkg from "some-pkg";').length > 0, true);
@@ -221,8 +282,11 @@ describe("pure readiness dialogue core", () => {
     assert.equal(findCorePurityViolations('await import // comment\n ("node:fs");').length > 0, true);
     assert.equal(findCorePurityViolations("Date['now']()").length > 0, true);
     assert.equal(findCorePurityViolations("Date?.now()").length > 0, true);
+    assert.equal(findCorePurityViolations("(Date).now()").length > 0, true);
+    assert.equal(findCorePurityViolations("const { now } = Date;").length > 0, true);
     assert.equal(findCorePurityViolations("Math?.random()").length > 0, true);
     assert.equal(findCorePurityViolations('Math["random"]()').length > 0, true);
+    assert.equal(findCorePurityViolations("const { random } = Math;").length > 0, true);
     assert.equal(findCorePurityViolations('import { x } from "./schemas.mjs";').length, 0);
 
     const coreDirUrl = new URL("../src/core/", import.meta.url);
