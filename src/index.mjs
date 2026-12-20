@@ -1,4 +1,4 @@
-export const PACKAGE_VERSION = "0.0.0";
+export { PACKAGE_VERSION } from "./version.mjs";
 
 export {
   DEFAULT_MAX_ROUNDS,
@@ -56,3 +56,5 @@ export {
   loadPolicyFile,
   loadTaskFile,
 } from "./loader.mjs";
+
+export { DEFAULT_STATE_DIR, runCli } from "./cli.mjs";
