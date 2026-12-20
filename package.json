@@ -1,6 +1,6 @@
 {
   "name": "agent-task-triage",
-  "version": "0.0.0",
+  "version": "0.1.0-preview.1",
   "description": "Independent, provider-neutral readiness triage library and CLI for agent tasks.",
   "type": "module",
   "license": "MIT",
@@ -19,6 +19,8 @@
   "files": [
     "bin/",
     "src/",
+    "examples/http-command-wrapper.mjs",
+    "SKILL.md",
     "LICENSE",
     "README.md",
     "CHANGELOG.md"

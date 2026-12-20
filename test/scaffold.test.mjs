@@ -18,7 +18,7 @@ describe("package scaffold", () => {
     assert.equal(pkg.dependencies, undefined);
     assert.equal(pkg.devDependencies, undefined);
     assert.equal(PACKAGE_VERSION, pkg.version);
-    assert.equal(PACKAGE_VERSION, "0.0.0");
+    assert.equal(PACKAGE_VERSION, "0.1.0-preview.1");
   });
 
   it("supports --version and --help and exits 1 on unknown or missing arguments", () => {
@@ -27,7 +27,7 @@ describe("package scaffold", () => {
       encoding: "utf8",
     });
     assert.equal(versionRun.status, 0);
-    assert.equal(versionRun.stdout, "0.0.0\n");
+    assert.equal(versionRun.stdout, "0.1.0-preview.1\n");
     assert.equal(versionRun.stderr, "");
 
     const helpRun = spawnSync(process.execPath, [binPath, "--help"], {
@@ -81,7 +81,7 @@ describe("package scaffold", () => {
 
     const versionRes = await runPiped(["--version"]);
     assert.equal(versionRes.code, 0);
-    assert.equal(versionRes.stdout, "0.0.0\n");
+    assert.equal(versionRes.stdout, "0.1.0-preview.1\n");
     assert.equal(versionRes.stderr, "");
 
     const helpRes = await runPiped(["--help"]);
