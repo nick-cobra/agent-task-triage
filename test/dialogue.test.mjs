@@ -121,26 +121,36 @@ function assertDeeplyFrozenTree(value, seen = new Set()) {
   }
 }
 
+function stripComments(source) {
+  return source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " ");
+}
+
 function findCorePurityViolations(source) {
+  const cleaned = stripComments(source);
   const violations = [];
   const staticSpecifiers = [
-    ...source.matchAll(/^\s*import\s+[\s\S]*?\bfrom\s*["']([^"']+)["']/gm),
-    ...source.matchAll(/^\s*import\s*["']([^"']+)["']/gm),
-    ...source.matchAll(/^\s*export\s+[\s\S]*?\bfrom\s*["']([^"']+)["']/gm),
+    ...cleaned.matchAll(/\bimport\b[^;]*?\bfrom\s*["']([^"']+)["']/g),
+    ...cleaned.matchAll(/\bimport\s*["']([^"']+)["']/g),
+    ...cleaned.matchAll(/\bexport\b[^;]*?\bfrom\s*["']([^"']+)["']/g),
   ];
   for (const match of staticSpecifiers) {
     if (!match[1].startsWith("./")) {
       violations.push(`disallowed specifier "${match[1]}"`);
     }
   }
-  if (/\bimport\s*\(/.test(source)) {
+  if (/\bimport\s*\(/.test(cleaned)) {
     violations.push("dynamic import()");
   }
-  if (/\brequire\s*\(/.test(source)) {
+  if (/\brequire\s*\(/.test(cleaned)) {
     violations.push("require()");
   }
-  for (const forbidden of [/\bfetch\b/, /\bprocess\b/, /\bDate\.now\b/, /\bMath\.random\b/]) {
-    if (forbidden.test(source)) {
+  for (const forbidden of [
+    /\bfetch\b/,
+    /\bprocess\b/,
+    /\bDate\s*\.\s*now\b/,
+    /\bMath\s*\.\s*random\b/,
+  ]) {
+    if (forbidden.test(cleaned)) {
       violations.push(`forbidden reference ${forbidden}`);
     }
   }
@@ -152,9 +162,14 @@ describe("pure readiness dialogue core", () => {
     // Regression checks proving prohibited imports fail the scanner
     assert.equal(findCorePurityViolations('import "node:fs";').length > 0, true);
     assert.equal(findCorePurityViolations('import fs from "node:fs";').length > 0, true);
+    assert.equal(findCorePurityViolations("import{readFileSync}from'node:fs';").length > 0, true);
+    assert.equal(findCorePurityViolations('const x = 1; import "node:fs";').length > 0, true);
+    assert.equal(findCorePurityViolations('const x = 1; import{a}from"pkg";').length > 0, true);
     assert.equal(findCorePurityViolations('import pkg from "some-pkg";').length > 0, true);
     assert.equal(findCorePurityViolations('export { x } from "node:path";').length > 0, true);
     assert.equal(findCorePurityViolations('await import("./x.mjs");').length > 0, true);
+    assert.equal(findCorePurityViolations('await import/*comment*/("node:fs");').length > 0, true);
+    assert.equal(findCorePurityViolations('await import // comment\n ("node:fs");').length > 0, true);
     assert.equal(findCorePurityViolations('import { x } from "./schemas.mjs";').length, 0);
 
     const coreDirUrl = new URL("../src/core/", import.meta.url);
@@ -245,9 +260,9 @@ describe("pure readiness dialogue core", () => {
     );
     assert.match(
       r1Req.value.instructions,
-      /responseSchema \(version: 1, summary, findings, resolutions\)/,
+      /return a single JSON object matching responseSchema \(version: 1, summary, findings, resolutions\)/,
     );
-    assert.match(r1Req.value.instructions, /Every finding id must be unique/);
+    assert.match(r1Req.value.instructions, /Every finding id must be unique within this response/);
     assert.match(r1Req.value.instructions, /On round 1, resolutions must be an empty array \[\]/);
 
     // Mutating nested fields in request.responseSchema does not affect CHALLENGER_RESPONSE_SCHEMA or next request
@@ -306,7 +321,11 @@ describe("pure readiness dialogue core", () => {
     assert.equal(validateChallengerRequest(r2Req.value).ok, true);
     assert.match(
       r2Req.value.instructions,
-      /must not reuse any prior finding id \(prior finding ids: \["F1, A","F2"\]\)/,
+      /return a single JSON object matching responseSchema \(version: 1, summary, findings, resolutions\)/,
+    );
+    assert.match(
+      r2Req.value.instructions,
+      /Every finding id must be unique and must not reuse any prior finding id \(prior finding ids: \["F1, A","F2"\]\)/,
     );
     assert.match(
       r2Req.value.instructions,
@@ -594,7 +613,7 @@ describe("pure readiness dialogue core", () => {
       "UNKNOWN_PROPERTY",
     );
 
-    // Frozen input non-mutation
+    // Frozen input non-mutation across createSession, prepareReview (R1 & R2), and applyReview (R1 & R2)
     const prior = [{ assessmentId: "a0", revision: "rev-0", verdict: "needs-input" }];
     const frozenCreated = createSession(
       deepFreeze({
@@ -609,7 +628,59 @@ describe("pure readiness dialogue core", () => {
     assert.deepEqual(frozenCreated.value.priorAssessments, prior);
     assert.equal(validateSession(frozenCreated.value).ok, true);
 
-    // Two-way deep independence across createSession, prepareReview, applyReview
+    const frozenPrep1 = prepareReview(
+      deepFreeze({
+        session: frozenCreated.value,
+        task: makeTask(),
+        policy: makePolicy(),
+        runnerBinding: makeBinding(),
+      }),
+    );
+    assert.equal(frozenPrep1.ok, true);
+
+    const frozenApply1 = applyReview(
+      deepFreeze({
+        session: frozenCreated.value,
+        task: makeTask(),
+        policy: makePolicy(),
+        runnerBinding: makeBinding(),
+        response: makeResponse({ findings: [makeFinding({ id: "F1" })] }),
+      }),
+    );
+    assert.equal(frozenApply1.ok, true);
+
+    const frozenTask2 = makeTask({
+      revision: "rev-2",
+      body: "Line one of body.\nAdded edge-case rule.",
+    });
+    const frozenAns2 = [
+      makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Added edge-case rule." } }),
+    ];
+    const frozenPrep2 = prepareReview(
+      deepFreeze({
+        session: frozenApply1.value.session,
+        task: frozenTask2,
+        policy: makePolicy(),
+        runnerBinding: makeBinding(),
+        answers: frozenAns2,
+      }),
+    );
+    assert.equal(frozenPrep2.ok, true);
+
+    const frozenApply2 = applyReview(
+      deepFreeze({
+        session: frozenApply1.value.session,
+        task: frozenTask2,
+        policy: makePolicy(),
+        runnerBinding: makeBinding(),
+        answers: frozenAns2,
+        response: makeResponse({ resolutions: [makeResolution({ findingId: "F1" })] }),
+      }),
+    );
+    assert.equal(frozenApply2.ok, true);
+    assert.equal(frozenApply2.value.verdict, "ready");
+
+    // Two-way deep independence across createSession, prepareReview, and follow-up applyReview
     const mutTask = makeTask();
     const mutBinding = makeBinding();
     const mutPrior = [{ assessmentId: "a0", revision: "rev-0", verdict: "needs-input" }];
@@ -664,6 +735,32 @@ describe("pure readiness dialogue core", () => {
     assert.deepEqual(prep2.value.policyRules, ["Every finding must cite evidence."]);
     assert.equal(prep2.value.priorRounds[0].answers[0].citation.quote, "Added edge-case rule.");
     assert.notEqual(prep2.value.priorRounds[0].findings[0], app1.value.session.rounds[0].findings[0]);
+
+    // Follow-up applyReview deep independence for existing history, priorAssessments, answers, and resolutions
+    const r2Task = makeTask({ revision: "rev-2", body: "Line one of body.\nAdded edge-case rule." });
+    const r2Ans = [makeAnswer({ findingId: "F1", citation: { path: "task", quote: "Added edge-case rule." } })];
+    const r2Resp = makeResponse({
+      resolutions: [makeResolution({ findingId: "F1", status: "resolved", note: "Verified." })],
+    });
+    const app2 = applyReview({
+      session: app1.value.session,
+      task: r2Task,
+      policy: makePolicy(),
+      runnerBinding: freshBinding,
+      answers: r2Ans,
+      response: r2Resp,
+    });
+    assert.equal(app2.ok, true);
+    app1.value.session.priorAssessments[0].verdict = "failed";
+    app1.value.session.rounds[0].findings[0].quote = "mutated-r1-finding";
+    app1.value.session.rounds[0].taskSnapshot.contextFiles[0].content = "mutated-r1-file";
+    r2Ans[0].citation.quote = "mutated-r2-answer";
+    r2Resp.resolutions[0].note = "mutated-r2-resolution";
+    assert.equal(app2.value.session.priorAssessments[0].verdict, "needs-input");
+    assert.equal(app2.value.session.rounds[0].findings[0].quote, "Line one of body.");
+    assert.equal(app2.value.session.rounds[0].taskSnapshot.contextFiles[0].content, "Spec line A\nSpec line B");
+    assert.equal(app2.value.session.rounds[1].answers[0].citation.quote, "Added edge-case rule.");
+    assert.equal(app2.value.session.rounds[1].resolutions[0].note, "Verified.");
   });
 
   it("enforces all refusal error codes, history invariants, citation checks, precedence, and disallowed new blockers", () => {
