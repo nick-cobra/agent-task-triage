@@ -27,6 +27,13 @@ export {
 } from "./core/dialogue.mjs";
 
 export {
+  MAX_LINE_PAIRS,
+  addedText,
+  diffLines,
+  unifiedDiff,
+} from "./core/diff.mjs";
+
+export {
   encodeSessionId,
   readSession,
   withSessionLock,
