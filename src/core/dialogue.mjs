@@ -46,6 +46,8 @@ function buildChallengerResponseSchema() {
             evidence: { type: "string", minLength: 1 },
             consequence: { type: "string", minLength: 1 },
             needsHumanDecision: { type: "boolean" },
+            dimension: { type: "string", minLength: 1 },
+            confidence: { type: "string", enum: ["high", "medium", "low"] },
           },
         },
       },
@@ -214,6 +216,12 @@ function cloneFinding(finding) {
   if (Object.hasOwn(finding, "needsHumanDecision")) {
     copy.needsHumanDecision = finding.needsHumanDecision;
   }
+  if (Object.hasOwn(finding, "dimension")) {
+    copy.dimension = finding.dimension;
+  }
+  if (Object.hasOwn(finding, "confidence")) {
+    copy.confidence = finding.confidence;
+  }
   return copy;
 }
 
@@ -227,6 +235,13 @@ function cloneAnswer(answer) {
     copy.citation = {
       path: answer.citation.path,
       quote: answer.citation.quote,
+    };
+  }
+  if (Object.hasOwn(answer, "humanDecision")) {
+    copy.humanDecision = {
+      question: answer.humanDecision.question,
+      options: [...answer.humanDecision.options],
+      default: answer.humanDecision.default,
     };
   }
   return copy;

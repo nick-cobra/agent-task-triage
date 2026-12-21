@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_ROUNDS,
   DEFAULT_TIMEOUT_SECONDS,
   ENV_VAR_NAME_PATTERN,
+  FINDING_CONFIDENCES,
   MAX_RESPONSE_SCHEMA_DEPTH,
   SCHEMA_VERSION,
   SHA256_HEX_PATTERN,
@@ -870,6 +871,168 @@ describe("closed protocol schemas", () => {
         }),
       ).code,
       "UNKNOWN_PROPERTY",
+    );
+  });
+
+  it("validates optional Policy flags, Finding dimension/confidence, and Answer humanDecision with deep independence", () => {
+    assert.deepEqual(FINDING_CONFIDENCES, ["high", "medium", "low"]);
+    assert.equal(Object.isFrozen(FINDING_CONFIDENCES), true);
+
+    // Policy optional fields
+    const dimsInput = ["decision-closure", "decisive-proof"];
+    const polOk = validatePolicy(
+      makeCommandPolicy({
+        dimensions: dimsInput,
+        requireSourceCitation: true,
+        requireRevisionChangeOnAccept: false,
+      }),
+    );
+    assert.equal(polOk.ok, true);
+    assert.deepEqual(polOk.value.dimensions, ["decision-closure", "decisive-proof"]);
+    assert.equal(polOk.value.requireSourceCitation, true);
+    assert.equal(polOk.value.requireRevisionChangeOnAccept, false);
+    // Deep independence
+    dimsInput.push("mutated");
+    assert.deepEqual(polOk.value.dimensions, ["decision-closure", "decisive-proof"]);
+
+    assert.equal(validatePolicy(makeCommandPolicy({ dimensions: [] })).code, "INVALID_VALUE");
+    assert.equal(validatePolicy(makeCommandPolicy({ dimensions: ["  "] })).code, "INVALID_VALUE");
+    assert.equal(validatePolicy(makeCommandPolicy({ dimensions: ["a", "a"] })).code, "INVALID_VALUE");
+    assert.equal(
+      validatePolicy(
+        makeCommandPolicy({ dimensions: Array.from({ length: 65 }, (_, i) => `d${i}`) }),
+      ).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(validatePolicy(makeCommandPolicy({ dimensions: "a" })).code, "INVALID_TYPE");
+    assert.equal(validatePolicy(makeCommandPolicy({ dimensions: [123] })).code, "INVALID_TYPE");
+    assert.equal(validatePolicy(makeCommandPolicy({ requireSourceCitation: "yes" })).code, "INVALID_TYPE");
+    assert.equal(
+      validatePolicy(makeCommandPolicy({ requireRevisionChangeOnAccept: 1 })).code,
+      "INVALID_TYPE",
+    );
+
+    // Finding optional dimension & confidence
+    for (const conf of ["high", "medium", "low"]) {
+      const fOk = validateFinding(makeFinding({ dimension: "decisive-proof", confidence: conf }));
+      assert.equal(fOk.ok, true);
+      assert.equal(fOk.value.dimension, "decisive-proof");
+      assert.equal(fOk.value.confidence, conf);
+    }
+    assert.equal(validateFinding(makeFinding({ dimension: "   " })).code, "INVALID_VALUE");
+    assert.equal(validateFinding(makeFinding({ dimension: 42 })).code, "INVALID_TYPE");
+    assert.equal(validateFinding(makeFinding({ confidence: "certain" })).code, "INVALID_VALUE");
+    assert.equal(validateFinding(makeFinding({ confidence: 1 })).code, "INVALID_TYPE");
+
+    // Answer optional humanDecision
+    const hdOpts = ["Option A", "Option B"];
+    const ansOk = validateAnswer(
+      makeAnswer({
+        disposition: "human-decision",
+        humanDecision: {
+          question: "Which tier?",
+          options: hdOpts,
+          default: "Option A",
+        },
+      }),
+    );
+    assert.equal(ansOk.ok, true);
+    assert.deepEqual(ansOk.value.humanDecision, {
+      question: "Which tier?",
+      options: ["Option A", "Option B"],
+      default: "Option A",
+    });
+    hdOpts.push("Option C");
+    assert.deepEqual(ansOk.value.humanDecision.options, ["Option A", "Option B"]);
+
+    // humanDecision refused on accepted and rejected
+    const validHd = { question: "Q?", options: ["A", "B"], default: "A" };
+    assert.equal(
+      validateAnswer(makeAnswer({ disposition: "accepted", humanDecision: validHd })).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(
+      validateAnswer(makeAnswer({ disposition: "rejected", humanDecision: validHd })).code,
+      "INVALID_VALUE",
+    );
+
+    // humanDecision validation bounds & unknown keys
+    assert.equal(
+      validateAnswer(makeAnswer({ disposition: "human-decision", humanDecision: "bad" })).code,
+      "INVALID_TYPE",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({ disposition: "human-decision", humanDecision: { ...validHd, extra: 1 } }),
+      ).code,
+      "UNKNOWN_PROPERTY",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({ disposition: "human-decision", humanDecision: { options: ["A", "B"], default: "A" } }),
+      ).code,
+      "MISSING_FIELD",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({ disposition: "human-decision", humanDecision: { ...validHd, question: "   " } }),
+      ).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({
+          disposition: "human-decision",
+          humanDecision: { ...validHd, question: "q".repeat(1001) },
+        }),
+      ).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({ disposition: "human-decision", humanDecision: { ...validHd, options: ["A"] } }),
+      ).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({
+          disposition: "human-decision",
+          humanDecision: {
+            question: "Q?",
+            options: Array.from({ length: 11 }, (_, i) => `O${i}`),
+            default: "O0",
+          },
+        }),
+      ).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({ disposition: "human-decision", humanDecision: { ...validHd, options: ["A", "A"] } }),
+      ).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({ disposition: "human-decision", humanDecision: { ...validHd, options: ["A", "  "] } }),
+      ).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({
+          disposition: "human-decision",
+          humanDecision: { question: "Q?", options: ["A", "x".repeat(201)], default: "A" },
+        }),
+      ).code,
+      "INVALID_VALUE",
+    );
+    assert.equal(
+      validateAnswer(
+        makeAnswer({ disposition: "human-decision", humanDecision: { ...validHd, default: "Z" } }),
+      ).code,
+      "INVALID_VALUE",
     );
   });
 });
