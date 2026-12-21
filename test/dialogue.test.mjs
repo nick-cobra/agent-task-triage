@@ -1645,6 +1645,20 @@ describe("pure readiness dialogue core", () => {
       "MISSING_SOURCE_CITATION",
     );
 
+    // Allowed when requireSourceCitation is false or omitted
+    for (const offPolicy of [makePolicy({ requireSourceCitation: false }), makePolicy()]) {
+      assert.equal(
+        prepareReview({
+          session: s1,
+          task: task1,
+          policy: offPolicy,
+          runnerBinding,
+          answers: [{ findingId: "F1", disposition: "rejected", explanation: "Already handled." }],
+        }).ok,
+        true,
+      );
+    }
+
     // Allowed when explanation contains file:line
     assert.equal(
       prepareReview({
