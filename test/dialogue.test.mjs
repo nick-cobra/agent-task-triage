@@ -1511,4 +1511,239 @@ describe("pure readiness dialogue core", () => {
     r3Prep.value.priorRounds[0].answers[0].humanDecision.options.push("MUTATED");
     assert.deepEqual(inProgWithHd.rounds[1].answers[0].humanDecision.options, ["A", "B"]);
   });
+
+  it("enforces optional Policy guards (UNCHANGED_TASK_ON_ACCEPT, MISSING_SOURCE_CITATION, INVALID_FINDING_DIMENSION) with exact precedence", () => {
+    const task1 = makeTask({ revision: "rev-1" });
+    const task2 = makeTask({
+      revision: "rev-2",
+      body: "Line one of body.\nLine two of body.\nAdded clarification line.",
+    });
+    const runnerBinding = makeBinding();
+    const policy = makePolicy({
+      dimensions: ["decision-closure", "decisive-proof"],
+      requireSourceCitation: true,
+      requireRevisionChangeOnAccept: true,
+    });
+    const s0 = createSession({ id: "s-guards", assessmentId: "a1", task: task1, runnerBinding }).value;
+
+    // prepareReview surfaces policy.dimensions in instructions (and omits it when absent)
+    const p1 = prepareReview({ session: s0, task: task1, policy, runnerBinding });
+    assert.equal(p1.ok, true);
+    assert.equal(
+      p1.value.instructions.includes(
+        "Every blocking finding must include a dimension from: decision-closure, decisive-proof.",
+      ),
+      true,
+    );
+    const pNoDims = prepareReview({
+      session: s0,
+      task: task1,
+      policy: makePolicy(),
+      runnerBinding,
+    });
+    assert.equal(pNoDims.ok, true);
+    assert.equal(pNoDims.value.instructions.includes("must include a dimension from:"), false);
+
+    // INVALID_FINDING_DIMENSION on round 1: missing or disallowed dimension on blocking finding refused
+    assertRefusal(
+      applyReview({
+        session: s0,
+        task: task1,
+        policy,
+        runnerBinding,
+        response: makeResponse({ findings: [makeFinding({ id: "F1", severity: "blocking" })] }),
+      }),
+      "INVALID_FINDING_DIMENSION",
+    );
+    assertRefusal(
+      applyReview({
+        session: s0,
+        task: task1,
+        policy,
+        runnerBinding,
+        response: makeResponse({
+          findings: [makeFinding({ id: "F1", severity: "blocking", dimension: "other" })],
+        }),
+      }),
+      "INVALID_FINDING_DIMENSION",
+    );
+
+    // Advisory findings are NOT restricted by policy.dimensions (may omit dimension or use "other")
+    const r1 = applyReview({
+      session: s0,
+      task: task1,
+      policy,
+      runnerBinding,
+      response: makeResponse({
+        findings: [
+          makeFinding({ id: "F1", severity: "blocking", dimension: "decision-closure" }),
+          makeFinding({ id: "F2", severity: "advisory" }),
+          makeFinding({ id: "F3", severity: "advisory", dimension: "other" }),
+        ],
+      }),
+    });
+    assert.equal(r1.ok, true);
+    const s1 = r1.value.session;
+
+    // UNCHANGED_TASK_ON_ACCEPT when requireRevisionChangeOnAccept: true and revision unchanged
+    assertRefusal(
+      prepareReview({
+        session: s1,
+        task: task1,
+        policy,
+        runnerBinding,
+        answers: [
+          {
+            findingId: "F1",
+            disposition: "accepted",
+            explanation: "Updated.",
+            citation: { path: "task", quote: "DOES_NOT_EXIST" },
+          },
+        ],
+      }),
+      "UNCHANGED_TASK_ON_ACCEPT", // also proves UNCHANGED_TASK_ON_ACCEPT precedes UNRESOLVABLE_CITATION
+    );
+
+    // Allowed when revision changed
+    const acceptChanged = prepareReview({
+      session: s1,
+      task: task2,
+      policy,
+      runnerBinding,
+      answers: [
+        {
+          findingId: "F1",
+          disposition: "accepted",
+          explanation: "Added clarification.",
+          citation: { path: "task", quote: "Added clarification line." },
+        },
+      ],
+    });
+    assert.equal(acceptChanged.ok, true);
+
+    // Allowed when flag is false/omitted
+    assert.equal(
+      prepareReview({
+        session: s1,
+        task: task1,
+        policy: makePolicy({ requireRevisionChangeOnAccept: false }),
+        runnerBinding,
+        answers: [{ findingId: "F1", disposition: "accepted", explanation: "ok" }],
+      }).ok,
+      true,
+    );
+
+    // MISSING_SOURCE_CITATION when rejected lacks both citation and file:line
+    assertRefusal(
+      prepareReview({
+        session: s1,
+        task: task1,
+        policy,
+        runnerBinding,
+        answers: [{ findingId: "F1", disposition: "rejected", explanation: "Already handled." }],
+      }),
+      "MISSING_SOURCE_CITATION",
+    );
+
+    // Allowed when explanation contains file:line
+    assert.equal(
+      prepareReview({
+        session: s1,
+        task: task1,
+        policy,
+        runnerBinding,
+        answers: [
+          {
+            findingId: "F1",
+            disposition: "rejected",
+            explanation: "Already handled in src/core/dialogue.mjs:42.",
+          },
+        ],
+      }).ok,
+      true,
+    );
+
+    // Allowed when structured citation is present
+    assert.equal(
+      prepareReview({
+        session: s1,
+        task: task1,
+        policy,
+        runnerBinding,
+        answers: [
+          {
+            findingId: "F1",
+            disposition: "rejected",
+            explanation: "Already in task.",
+            citation: { path: "task", quote: "Line one of body." },
+          },
+        ],
+      }).ok,
+      true,
+    );
+
+    // Precedence: UNCHANGED_TASK_ON_ACCEPT precedes MISSING_SOURCE_CITATION (2 open blockers)
+    const r1Two = applyReview({
+      session: s0,
+      task: task1,
+      policy,
+      runnerBinding,
+      response: makeResponse({
+        findings: [
+          makeFinding({ id: "B1", severity: "blocking", dimension: "decision-closure" }),
+          makeFinding({ id: "B2", severity: "blocking", dimension: "decisive-proof" }),
+        ],
+      }),
+    }).value.session;
+    assertRefusal(
+      prepareReview({
+        session: r1Two,
+        task: task1,
+        policy,
+        runnerBinding,
+        answers: [
+          { findingId: "B1", disposition: "rejected", explanation: "no source" },
+          { findingId: "B2", disposition: "accepted", explanation: "no change" },
+        ],
+      }),
+      "UNCHANGED_TASK_ON_ACCEPT",
+    );
+
+    // Precedence: MISSING_RESOLUTION precedes INVALID_FINDING_DIMENSION which precedes DISALLOWED_NEW_BLOCKER
+    const validR2Ans = [
+      {
+        findingId: "F1",
+        disposition: "rejected",
+        explanation: "See src/core/dialogue.mjs:42.",
+      },
+    ];
+    assertRefusal(
+      applyReview({
+        session: s1,
+        task: task1,
+        policy,
+        runnerBinding,
+        answers: validR2Ans,
+        response: makeResponse({
+          findings: [makeFinding({ id: "F4", severity: "blocking", quote: "Line one of body." })],
+          resolutions: [],
+        }),
+      }),
+      "MISSING_RESOLUTION",
+    );
+    assertRefusal(
+      applyReview({
+        session: s1,
+        task: task1,
+        policy,
+        runnerBinding,
+        answers: validR2Ans,
+        response: makeResponse({
+          findings: [makeFinding({ id: "F4", severity: "blocking", quote: "Line one of body." })],
+          resolutions: [makeResolution({ findingId: "F1" })],
+        }),
+      }),
+      "INVALID_FINDING_DIMENSION",
+    );
+  });
 });

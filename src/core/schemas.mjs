@@ -4,6 +4,7 @@ export const DEFAULT_TIMEOUT_SECONDS = 300;
 export const MAX_RESPONSE_SCHEMA_DEPTH = 64;
 export const ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 export const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+export const SOURCE_LOCATION_PATTERN = /[\w@.-]+(?:\/[\w@.-]+)*\.[A-Za-z0-9]+:\d+/;
 export const FINDING_CONFIDENCES = Object.freeze(["high", "medium", "low"]);
 
 const INTERNAL_ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;

@@ -8,6 +8,8 @@ import {
   validateTaskSnapshot,
 } from "./schemas.mjs";
 
+const INTERNAL_SOURCE_LOCATION_PATTERN = /[\w@.-]+(?:\/[\w@.-]+)*\.[A-Za-z0-9]+:\d+/;
+
 const CREATE_SESSION_KEYS = new Set([
   "id",
   "assessmentId",
@@ -247,7 +249,7 @@ function cloneAnswer(answer) {
   return copy;
 }
 
-function buildInstructions(round, priorOpenBlockers, seenFindingIds) {
+function buildInstructions(round, priorOpenBlockers, seenFindingIds, dimensions) {
   const lines = [
     "Review the task snapshot and return a single JSON object matching responseSchema (version: 1, summary, findings, resolutions).",
   ];
@@ -266,6 +268,9 @@ function buildInstructions(round, priorOpenBlockers, seenFindingIds) {
     lines.push(
       `On round ${round}, any new finding with severity "blocking" must quote text appearing verbatim in changedText.`,
     );
+  }
+  if (Array.isArray(dimensions) && dimensions.length > 0) {
+    lines.push(`Every blocking finding must include a dimension from: ${dimensions.join(", ")}.`);
   }
   return lines.join("\n");
 }
@@ -465,6 +470,37 @@ function runPreChecks(input, allowedKeys, fnName, requireResponse) {
     }
   }
 
+  // Policy answer guards (after coverage checks, before citation resolution)
+  if (session.rounds.length > 0 && policy.requireRevisionChangeOnAccept === true) {
+    const lastRevision = session.rounds[session.rounds.length - 1].revision;
+    if (task.revision === lastRevision) {
+      for (let i = 0; i < answers.length; i += 1) {
+        if (answers[i].disposition === "accepted") {
+          return fail(
+            "UNCHANGED_TASK_ON_ACCEPT",
+            `answer for "${answers[i].findingId}" is "accepted", but task.revision did not change from "${lastRevision}"`,
+          );
+        }
+      }
+    }
+  }
+
+  if (session.rounds.length > 0 && policy.requireSourceCitation === true) {
+    for (let i = 0; i < answers.length; i += 1) {
+      const ans = answers[i];
+      if (
+        ans.disposition === "rejected" &&
+        !Object.hasOwn(ans, "citation") &&
+        !INTERNAL_SOURCE_LOCATION_PATTERN.test(ans.explanation)
+      ) {
+        return fail(
+          "MISSING_SOURCE_CITATION",
+          `rejected answer for "${ans.findingId}" requires either a structured citation or a file:line source reference in explanation`,
+        );
+      }
+    }
+  }
+
   // Citation resolution
   const contextByPath = new Map();
   for (let i = 0; i < task.contextFiles.length; i += 1) {
@@ -572,7 +608,12 @@ function prepareReviewInternal(input) {
   return ok({
     version: SCHEMA_VERSION,
     round: nextRound,
-    instructions: buildInstructions(nextRound, priorOpenBlockers, seenFindingIds),
+    instructions: buildInstructions(
+      nextRound,
+      priorOpenBlockers,
+      seenFindingIds,
+      policy.dimensions,
+    ),
     policyRules: [...policy.rules],
     task,
     changedText,
@@ -628,6 +669,22 @@ function applyReviewInternal(input) {
           "MISSING_RESOLUTION",
           `missing resolution for open blocker "${priorOpenBlockers[i].id}"`,
         );
+      }
+    }
+  }
+
+  // 4b. INVALID_FINDING_DIMENSION (blocking findings only)
+  if (Array.isArray(policy.dimensions) && policy.dimensions.length > 0) {
+    const allowedDims = new Set(policy.dimensions);
+    for (let i = 0; i < response.findings.length; i += 1) {
+      const f = response.findings[i];
+      if (f.severity === "blocking") {
+        if (!Object.hasOwn(f, "dimension") || !allowedDims.has(f.dimension)) {
+          return fail(
+            "INVALID_FINDING_DIMENSION",
+            `blocking finding "${f.id}" must include a dimension from [${policy.dimensions.join(", ")}]`,
+          );
+        }
       }
     }
   }

@@ -8,6 +8,7 @@ export {
   MAX_RESPONSE_SCHEMA_DEPTH,
   SCHEMA_VERSION,
   SHA256_HEX_PATTERN,
+  SOURCE_LOCATION_PATTERN,
   validateAnswer,
   validateChallengerRequest,
   validateChallengerResponse,
