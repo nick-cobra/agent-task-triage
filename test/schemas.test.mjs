@@ -10,6 +10,7 @@ import {
   MAX_RESPONSE_SCHEMA_DEPTH,
   SCHEMA_VERSION,
   SHA256_HEX_PATTERN,
+  SOURCE_LOCATION_PATTERN,
   validateAnswer,
   validateChallengerRequest,
   validateChallengerResponse,
@@ -877,6 +878,9 @@ describe("closed protocol schemas", () => {
   it("validates optional Policy flags, Finding dimension/confidence, and Answer humanDecision with deep independence", () => {
     assert.deepEqual(FINDING_CONFIDENCES, ["high", "medium", "low"]);
     assert.equal(Object.isFrozen(FINDING_CONFIDENCES), true);
+    assert.equal(SOURCE_LOCATION_PATTERN instanceof RegExp, true);
+    assert.equal(SOURCE_LOCATION_PATTERN.test("src/core/dialogue.mjs:42"), true);
+    assert.equal(SOURCE_LOCATION_PATTERN.test("no line number here"), false);
 
     // Policy optional fields
     const dimsInput = ["decision-closure", "decisive-proof"];
