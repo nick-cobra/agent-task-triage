@@ -257,21 +257,34 @@ export function unifiedDiff(before, after, options) {
     if (!diffRes.ok) return diffRes;
 
     const lines = diffRes.value;
-    const keep = new Set();
+    const keep = new Uint8Array(lines.length);
+    let dist = contextLines + 1;
     for (let idx = 0; idx < lines.length; idx += 1) {
       if (lines[idx][0] !== " ") {
-        const lo = Math.max(0, idx - contextLines);
-        const hi = Math.min(lines.length - 1, idx + contextLines);
-        for (let k = lo; k <= hi; k += 1) {
-          keep.add(k);
-        }
+        dist = 0;
+      } else if (dist <= contextLines) {
+        dist += 1;
+      }
+      if (dist <= contextLines) {
+        keep[idx] = 1;
+      }
+    }
+    dist = contextLines + 1;
+    for (let idx = lines.length - 1; idx >= 0; idx -= 1) {
+      if (lines[idx][0] !== " ") {
+        dist = 0;
+      } else if (dist <= contextLines) {
+        dist += 1;
+      }
+      if (dist <= contextLines) {
+        keep[idx] = 1;
       }
     }
 
     const out = [beforeLabel, afterLabel];
     let previous = -2;
     for (let idx = 0; idx < lines.length; idx += 1) {
-      if (!keep.has(idx)) continue;
+      if (keep[idx] === 0) continue;
       if (idx !== previous + 1) {
         out.push("@@");
       }

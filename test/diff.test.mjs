@@ -50,6 +50,29 @@ describe("pure zero-I/O bounded line-level LCS diff helpers", () => {
       value: "--- reviewed\n+++ current\n@@\n+X\n-e",
     });
 
+    // Exact contextLines: 2 and default (2) with 4 unchanged neighbours on each side
+    const beforeCtx2 = "1\n2\n3\n4\nOLD\n6\n7\n8\n9";
+    const afterCtx2 = "1\n2\n3\n4\nNEW\n6\n7\n8\n9";
+    const expectedCtx2 = [
+      "--- reviewed",
+      "+++ current",
+      "@@",
+      " 3",
+      " 4",
+      "+NEW",
+      "-OLD",
+      " 6",
+      " 7",
+    ].join("\n");
+    assert.deepEqual(unifiedDiff(beforeCtx2, afterCtx2, { contextLines: 2 }), {
+      ok: true,
+      value: expectedCtx2,
+    });
+    assert.deepEqual(unifiedDiff(beforeCtx2, afterCtx2), {
+      ok: true,
+      value: expectedCtx2,
+    });
+
     // Multiple separated hunks with @@ dividers + custom contextLines and labels
     const beforeMulti = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10";
     const afterMulti = "1\nTWO\n3\n4\n5\n6\n7\n8\nNINE\n10";
