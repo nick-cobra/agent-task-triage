@@ -98,7 +98,7 @@ describe("readiness triage CLI (runCli and bin entrypoint)", () => {
   it("re-exports DEFAULT_STATE_DIR, runCli, and PACKAGE_VERSION and validates argv and options strictly", async () => {
     assert.equal(DEFAULT_STATE_DIR, ".agent-task-triage");
     assert.equal(typeof runCli, "function");
-    assert.equal(PACKAGE_VERSION, "0.1.0-preview.1");
+    assert.equal(PACKAGE_VERSION, "0.2.0");
 
     // null options accepted as absent
     const vCap = makeCapture();

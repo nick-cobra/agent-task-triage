@@ -99,7 +99,7 @@ function isAllowedTarballPath(relPath) {
 describe("preview packaging, offline install, example projects, and docs/SKILL.md verification", () => {
   it("packs cleanly, installs offline in isolation, runs Example Projects A and B, and validates SKILL.md and README.md CLI lines", async () => {
     const pkg = JSON.parse(await readFile(path.join(repoRoot, "package.json"), "utf8"));
-    assert.equal(pkg.version, "0.1.0-preview.1");
+    assert.equal(pkg.version, "0.2.0");
     assert.equal(pkg.license, "MIT");
     assert.equal(pkg.dependencies, undefined);
     assert.equal(pkg.devDependencies, undefined);
@@ -110,9 +110,9 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
 
     // Zero Cobra references anywhere in SKILL.md (including CobraHQ, nick-cobra)
     assert.equal(/cobra/i.test(skillMd), false, "SKILL.md must contain zero Cobra references");
-    assert.match(readmeMd, /## Known v0\.1 limitations/);
+    assert.match(readmeMd, /## Known v0\.2 limitations/);
     assert.match(readmeMd, /## Second-user trial checklist/);
-    assert.match(changelogMd, /## \[0\.1\.0-preview\.1\]/);
+    assert.match(changelogMd, /## \[0\.2\.0\]/);
 
     await withTempDir(async (tmp) => {
       const packDir = path.join(tmp, "pack");
@@ -169,7 +169,7 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
       assert.equal(packInfo.length, 1);
 
       const tarballName = packInfo[0].filename;
-      assert.equal(tarballName, "agent-task-triage-0.1.0-preview.1.tgz");
+      assert.equal(tarballName, "agent-task-triage-0.2.0.tgz");
       const packedPaths = packInfo[0].files.map((f) => f.path);
       assert.equal(packedPaths.includes("SKILL.md"), true);
       assert.equal(packedPaths.includes("examples/http-command-wrapper.mjs"), true);
@@ -211,7 +211,7 @@ describe("preview packaging, offline install, example projects, and docs/SKILL.m
         env: isolatedEnv,
       });
       assert.equal(verRes.code, 0);
-      assert.equal(verRes.stdout, "0.1.0-preview.1\n");
+      assert.equal(verRes.stdout, "0.2.0\n");
 
       // 3. Example Project A (stub external-command runner): start (exit 2) -> respond (exit 0 ready) -> status/inspect -> restart
       const projA = path.join(tmp, "project-a");

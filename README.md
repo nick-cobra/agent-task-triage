@@ -18,13 +18,13 @@ authoritative local session state plus redacted JSON and text reports.
 Install from a packed preview tarball offline:
 
 ```sh
-npm install --offline --ignore-scripts ./agent-task-triage-0.1.0-preview.1.tgz
+npm install --offline --ignore-scripts ./agent-task-triage-0.2.0.tgz
 ```
 
-Or install from the tagged GitHub release (note: `v0.1.0-preview.1` is tagged on `main` post-merge):
+Or install from the tagged GitHub release (note: `v0.2.0` is tagged on `main` post-merge):
 
 ```sh
-npm install github:nick-cobra/agent-task-triage#v0.1.0-preview.1
+npm install github:nick-cobra/agent-task-triage#v0.2.0
 ```
 
 No global instruction files or repository hooks are required.
@@ -148,7 +148,7 @@ This package ships a portable `SKILL.md` at the package root
 agents that support `SKILL.md` can load it without modifying any global
 instructions.
 
-## Known v0.1 limitations
+## Known v0.2 limitations
 
 - **Local filesystem state only:** Sessions are persisted under `--state-dir` (default `.agent-task-triage`); there is no remote sync or multi-user server.
 - **Single-host stale-lock recovery:** `withSessionLock` automatically recovers locks left by dead PIDs on the same host; a stale lock from another host remains `LOCK_HELD` until removed manually.
@@ -158,8 +158,8 @@ instructions.
 
 ## Second-user trial checklist
 
-- [ ] Install the packed tarball offline (`npm install --offline --ignore-scripts ./agent-task-triage-0.1.0-preview.1.tgz`) into a clean non-Git directory on Node 22.
-- [ ] Run `npx agent-task-triage --version` and confirm it prints `0.1.0-preview.1`.
+- [ ] Install the packed tarball offline (`npm install --offline --ignore-scripts ./agent-task-triage-0.2.0.tgz`) into a clean non-Git directory on Node 22.
+- [ ] Run `npx agent-task-triage --version` and confirm it prints `0.2.0`.
 - [ ] Run a task through `start` -> `status` -> `inspect` -> `respond` -> `restart` using either a command policy or an OpenAI-compatible HTTP policy.
 - [ ] Run a live hosted-provider smoke test against a real OpenAI-compatible HTTP endpoint with an exported API key via **both** the direct `http` runner policy and the packaged `examples/http-command-wrapper.mjs` `command` policy, confirming exit code `0`, `2`, or `3`, `report.json` written, and zero secret values leaked in state or reports.
 - [ ] Confirm `report.json` and `report.txt` are created under `.agent-task-triage/sessions/<encoded>/` and contain zero raw API keys or configured secrets.

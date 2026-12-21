@@ -6,6 +6,13 @@ and each tag has a matching section below.
 
 ## [Unreleased]
 
+## [0.2.0]
+
+### Added
+- Pure zero-I/O bounded line-level LCS diff module (`src/core/diff.mjs`, re-exported from `src/index.mjs`): `MAX_LINE_PAIRS`, `diffLines`, `unifiedDiff`, and `addedText` with O(n) context marking and `DIFF_TOO_LARGE` memory bounds.
+- Additive optional schema extensions (`src/core/schemas.mjs`, re-exported from `src/index.mjs`): frozen `FINDING_CONFIDENCES`, `SOURCE_LOCATION_PATTERN`, `Policy.dimensions`, `Policy.requireSourceCitation`, `Policy.requireRevisionChangeOnAccept`, `Finding.dimension`, `Finding.confidence`, and `Answer.humanDecision` (preserved across `priorRounds` and `openBlockers` in `src/core/dialogue.mjs`).
+- Optional policy behavioral guards in `src/core/dialogue.mjs`: `UNCHANGED_TASK_ON_ACCEPT`, `MISSING_SOURCE_CITATION`, and blocking-finding `INVALID_FINDING_DIMENSION` with `prepareReview` `instructions` surfacing.
+
 ## [0.1.0-preview.1]
 
 ### Added
