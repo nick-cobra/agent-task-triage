@@ -1621,17 +1621,19 @@ describe("pure readiness dialogue core", () => {
     });
     assert.equal(acceptChanged.ok, true);
 
-    // Allowed when flag is false/omitted
-    assert.equal(
-      prepareReview({
-        session: s1,
-        task: task1,
-        policy: makePolicy({ requireRevisionChangeOnAccept: false }),
-        runnerBinding,
-        answers: [{ findingId: "F1", disposition: "accepted", explanation: "ok" }],
-      }).ok,
-      true,
-    );
+    // Allowed when flag is false or omitted
+    for (const offPolicy of [makePolicy({ requireRevisionChangeOnAccept: false }), makePolicy()]) {
+      assert.equal(
+        prepareReview({
+          session: s1,
+          task: task1,
+          policy: offPolicy,
+          runnerBinding,
+          answers: [{ findingId: "F1", disposition: "accepted", explanation: "ok" }],
+        }).ok,
+        true,
+      );
+    }
 
     // MISSING_SOURCE_CITATION when rejected lacks both citation and file:line
     assertRefusal(
