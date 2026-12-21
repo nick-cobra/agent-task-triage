@@ -4,12 +4,14 @@ export const DEFAULT_TIMEOUT_SECONDS = 300;
 export const MAX_RESPONSE_SCHEMA_DEPTH = 64;
 export const ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 export const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+export const FINDING_CONFIDENCES = Object.freeze(["high", "medium", "low"]);
 
 const INTERNAL_ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 const INTERNAL_SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
 const FINDING_SEVERITIES = new Set(["blocking", "advisory"]);
+const INTERNAL_FINDING_CONFIDENCES = new Set(["high", "medium", "low"]);
 const ANSWER_DISPOSITIONS = new Set(["accepted", "rejected", "human-decision"]);
 const RESOLUTION_STATUSES = new Set(["resolved", "upheld", "withdrawn"]);
 const RUNNER_TYPES = new Set(["command", "http"]);
@@ -17,7 +19,15 @@ const VERDICTS = new Set(["ready", "needs-input", "in-progress", "failed"]);
 
 const CONTEXT_FILE_KEYS = new Set(["path", "sha256", "content"]);
 const TASK_SNAPSHOT_KEYS = new Set(["version", "id", "revision", "title", "body", "contextFiles"]);
-const POLICY_KEYS = new Set(["version", "maxRounds", "rules", "runner"]);
+const POLICY_KEYS = new Set([
+  "version",
+  "maxRounds",
+  "rules",
+  "runner",
+  "dimensions",
+  "requireSourceCitation",
+  "requireRevisionChangeOnAccept",
+]);
 const COMMAND_RUNNER_KEYS = new Set([
   "type",
   "executable",
@@ -34,9 +44,18 @@ const FINDING_KEYS = new Set([
   "evidence",
   "consequence",
   "needsHumanDecision",
+  "dimension",
+  "confidence",
 ]);
 const CITATION_KEYS = new Set(["path", "quote"]);
-const ANSWER_KEYS = new Set(["findingId", "disposition", "explanation", "citation"]);
+const HUMAN_DECISION_KEYS = new Set(["question", "options", "default"]);
+const ANSWER_KEYS = new Set([
+  "findingId",
+  "disposition",
+  "explanation",
+  "citation",
+  "humanDecision",
+]);
 const RESOLUTION_KEYS = new Set(["findingId", "status", "note"]);
 const PRIOR_ROUND_KEYS = new Set(["round", "revision", "findings", "answers"]);
 const CHALLENGER_REQUEST_KEYS = new Set([
@@ -513,12 +532,52 @@ function validatePolicyInternal(input, path) {
   const runnerVal = validateRunnerConfig(runnerField.value, joinPath(path, "runner"));
   if (!runnerVal.ok) return runnerVal;
 
-  return ok({
+  const out = {
     version: versionVal.value,
     maxRounds,
     rules: rulesVal.value,
     runner: runnerVal.value,
-  });
+  };
+
+  const dimsField = readField(input, "dimensions", path, false);
+  if (!dimsField.ok) return dimsField;
+  if (dimsField.present) {
+    const dimsPath = joinPath(path, "dimensions");
+    const dimsVal = validateArray(dimsField.value, dimsPath, validateNonEmptyString);
+    if (!dimsVal.ok) return dimsVal;
+    if (dimsVal.value.length < 1 || dimsVal.value.length > 64) {
+      return fail("INVALID_VALUE", dimsPath, "must contain between 1 and 64 dimensions");
+    }
+    const seenDims = new Set();
+    for (let i = 0; i < dimsVal.value.length; i += 1) {
+      if (seenDims.has(dimsVal.value[i])) {
+        return fail("INVALID_VALUE", joinIndex(dimsPath, i), `duplicate dimension "${dimsVal.value[i]}"`);
+      }
+      seenDims.add(dimsVal.value[i]);
+    }
+    out.dimensions = dimsVal.value;
+  }
+
+  const reqCitField = readField(input, "requireSourceCitation", path, false);
+  if (!reqCitField.ok) return reqCitField;
+  if (reqCitField.present) {
+    const reqCitVal = validateBoolean(reqCitField.value, joinPath(path, "requireSourceCitation"));
+    if (!reqCitVal.ok) return reqCitVal;
+    out.requireSourceCitation = reqCitVal.value;
+  }
+
+  const reqRevField = readField(input, "requireRevisionChangeOnAccept", path, false);
+  if (!reqRevField.ok) return reqRevField;
+  if (reqRevField.present) {
+    const reqRevVal = validateBoolean(
+      reqRevField.value,
+      joinPath(path, "requireRevisionChangeOnAccept"),
+    );
+    if (!reqRevVal.ok) return reqRevVal;
+    out.requireRevisionChangeOnAccept = reqRevVal.value;
+  }
+
+  return ok(out);
 }
 
 function validateFindingInternal(input, path) {
@@ -574,6 +633,27 @@ function validateFindingInternal(input, path) {
     out.needsHumanDecision = humanVal.value;
   }
 
+  const dimField = readField(input, "dimension", path, false);
+  if (!dimField.ok) return dimField;
+  if (dimField.present) {
+    const dimVal = validateNonEmptyString(dimField.value, joinPath(path, "dimension"));
+    if (!dimVal.ok) return dimVal;
+    out.dimension = dimVal.value;
+  }
+
+  const confField = readField(input, "confidence", path, false);
+  if (!confField.ok) return confField;
+  if (confField.present) {
+    const confVal = validateEnum(
+      confField.value,
+      INTERNAL_FINDING_CONFIDENCES,
+      "confidence",
+      joinPath(path, "confidence"),
+    );
+    if (!confVal.ok) return confVal;
+    out.confidence = confVal.value;
+  }
+
   return ok(out);
 }
 
@@ -597,6 +677,59 @@ function validateCitation(input, path) {
   return ok({
     path: pathVal.value,
     quote: quoteVal.value,
+  });
+}
+
+function validateHumanDecision(input, path) {
+  if (!isPlainObject(input)) {
+    return fail("INVALID_TYPE", path, "expected plain object");
+  }
+  const unknownErr = checkUnknownProperties(input, HUMAN_DECISION_KEYS, path);
+  if (unknownErr) return unknownErr;
+
+  const qField = readField(input, "question", path, true);
+  if (!qField.ok) return qField;
+  const qPath = joinPath(path, "question");
+  const qVal = validateNonEmptyString(qField.value, qPath);
+  if (!qVal.ok) return qVal;
+  if (qVal.value.length > 1000) {
+    return fail("INVALID_VALUE", qPath, "must be at most 1000 characters");
+  }
+
+  const optsField = readField(input, "options", path, true);
+  if (!optsField.ok) return optsField;
+  const optsPath = joinPath(path, "options");
+  const optsVal = validateArray(optsField.value, optsPath, validateNonEmptyString);
+  if (!optsVal.ok) return optsVal;
+  if (optsVal.value.length < 2 || optsVal.value.length > 10) {
+    return fail("INVALID_VALUE", optsPath, "must contain between 2 and 10 options");
+  }
+  const seenOpts = new Set();
+  for (let i = 0; i < optsVal.value.length; i += 1) {
+    const opt = optsVal.value[i];
+    if (opt.length > 200) {
+      return fail("INVALID_VALUE", joinIndex(optsPath, i), "option must be at most 200 characters");
+    }
+    if (seenOpts.has(opt)) {
+      return fail("INVALID_VALUE", joinIndex(optsPath, i), `duplicate option "${opt}"`);
+    }
+    seenOpts.add(opt);
+  }
+
+  const defField = readField(input, "default", path, true);
+  if (!defField.ok) return defField;
+  const defPath = joinPath(path, "default");
+  if (typeof defField.value !== "string") {
+    return fail("INVALID_TYPE", defPath, "expected string");
+  }
+  if (!seenOpts.has(defField.value)) {
+    return fail("INVALID_VALUE", defPath, "default must be one of options");
+  }
+
+  return ok({
+    question: qVal.value,
+    options: optsVal.value,
+    default: defField.value,
   });
 }
 
@@ -639,6 +772,22 @@ function validateAnswerInternal(input, path) {
     const citVal = validateCitation(citField.value, joinPath(path, "citation"));
     if (!citVal.ok) return citVal;
     out.citation = citVal.value;
+  }
+
+  const hdField = readField(input, "humanDecision", path, false);
+  if (!hdField.ok) return hdField;
+  if (hdField.present) {
+    const hdPath = joinPath(path, "humanDecision");
+    if (dispVal.value !== "human-decision") {
+      return fail(
+        "INVALID_VALUE",
+        hdPath,
+        'humanDecision is only allowed when disposition is "human-decision"',
+      );
+    }
+    const hdVal = validateHumanDecision(hdField.value, hdPath);
+    if (!hdVal.ok) return hdVal;
+    out.humanDecision = hdVal.value;
   }
 
   return ok(out);

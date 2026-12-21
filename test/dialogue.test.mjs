@@ -299,6 +299,8 @@ describe("pure readiness dialogue core", () => {
               evidence: { type: "string", minLength: 1 },
               consequence: { type: "string", minLength: 1 },
               needsHumanDecision: { type: "boolean" },
+              dimension: { type: "string", minLength: 1 },
+              confidence: { type: "string", enum: ["high", "medium", "low"] },
             },
           },
         },
@@ -1415,5 +1417,98 @@ describe("pure readiness dialogue core", () => {
       }),
       "UNKNOWN_PROPERTY",
     );
+  });
+
+  it("exposes optional dimension/confidence in CHALLENGER_RESPONSE_SCHEMA and preserves dimension, confidence, and deep-copied humanDecision across priorRounds and openBlockers", () => {
+    const itemSchema = CHALLENGER_RESPONSE_SCHEMA.properties.findings.items;
+    assert.deepEqual(itemSchema.required, ["id", "severity", "quote", "evidence", "consequence"]);
+    assert.deepEqual(itemSchema.properties.dimension, { type: "string", minLength: 1 });
+    assert.deepEqual(itemSchema.properties.confidence, {
+      type: "string",
+      enum: ["high", "medium", "low"],
+    });
+
+    const task = makeTask();
+    const policy = makePolicy();
+    const runnerBinding = makeBinding();
+    const s0 = createSession({ id: "s-ext", assessmentId: "a1", task, runnerBinding }).value;
+
+    const f1 = makeFinding({
+      id: "F1",
+      severity: "blocking",
+      dimension: "decision-closure",
+      confidence: "high",
+    });
+    const r1 = applyReview({
+      session: s0,
+      task,
+      policy,
+      runnerBinding,
+      response: makeResponse({ findings: [f1] }),
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.value.openBlockers[0].dimension, "decision-closure");
+    assert.equal(r1.value.openBlockers[0].confidence, "high");
+
+    // Round 2 prepareReview carries dimension/confidence in priorRounds
+    const r2Ans = [
+      {
+        findingId: "F1",
+        disposition: "human-decision",
+        explanation: "Needs product call.",
+        humanDecision: { question: "Pick?", options: ["A", "B"], default: "A" },
+      },
+    ];
+    const r2Prep = prepareReview({
+      session: r1.value.session,
+      task,
+      policy,
+      runnerBinding,
+      answers: r2Ans,
+    });
+    assert.equal(r2Prep.ok, true);
+    assert.equal(r2Prep.value.priorRounds[0].findings[0].dimension, "decision-closure");
+    assert.equal(r2Prep.value.priorRounds[0].findings[0].confidence, "high");
+
+    // Apply round 2 with humanDecision answer and verify round 3 priorRounds deep-copies humanDecision
+    const r2Apply = applyReview({
+      session: r1.value.session,
+      task,
+      policy,
+      runnerBinding,
+      answers: r2Ans,
+      response: makeResponse({
+        resolutions: [makeResolution({ findingId: "F1", status: "upheld", note: "waiting" })],
+      }),
+    });
+    assert.equal(r2Apply.ok, true);
+    assert.equal(r2Apply.value.verdict, "needs-input");
+    assert.deepEqual(r2Apply.value.session.rounds[1].answers[0].humanDecision, {
+      question: "Pick?",
+      options: ["A", "B"],
+      default: "A",
+    });
+
+    // Also verify cloneAnswer in prepareReview when an earlier round already has a humanDecision answer (synthetic in-progress session)
+    const inProgWithHd = {
+      ...r2Apply.value.session,
+      verdict: "in-progress",
+    };
+    const r3Prep = prepareReview({
+      session: inProgWithHd,
+      task,
+      policy,
+      runnerBinding,
+      answers: [{ findingId: "F1", disposition: "rejected", explanation: "nope" }],
+    });
+    assert.equal(r3Prep.ok, true);
+    assert.deepEqual(r3Prep.value.priorRounds[0].answers[0].humanDecision, {
+      question: "Pick?",
+      options: ["A", "B"],
+      default: "A",
+    });
+    // Mutating returned priorRounds humanDecision.options does not mutate input session
+    r3Prep.value.priorRounds[0].answers[0].humanDecision.options.push("MUTATED");
+    assert.deepEqual(inProgWithHd.rounds[1].answers[0].humanDecision.options, ["A", "B"]);
   });
 });
