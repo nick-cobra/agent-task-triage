@@ -181,7 +181,7 @@ describe("pure readiness dialogue core", () => {
     const coreFiles = readdirSync(coreDirUrl)
       .filter((name) => name.endsWith(".mjs"))
       .sort();
-    assert.deepEqual(coreFiles, ["dialogue.mjs", "schemas.mjs"]);
+    assert.deepEqual(coreFiles, ["dialogue.mjs", "diff.mjs", "schemas.mjs"]);
 
     for (const file of coreFiles) {
       const source = readFileSync(new URL(file, coreDirUrl), "utf8");
@@ -235,6 +235,26 @@ describe("pure readiness dialogue core", () => {
     );
     assert.equal(sandboxResult.ok, true);
     assert.equal(sandboxResult.verdict, "ready");
+
+    // Runtime sandbox verification for diff.mjs (zero imports, poisoned Date.now/Math.random)
+    const diffSrc = readFileSync(new URL("diff.mjs", coreDirUrl), "utf8").replace(
+      /^export\s+/gm,
+      "",
+    );
+    const diffSandboxResult = vm.runInContext(
+      `(() => {
+        ${diffSrc}
+        const dl = diffLines("a\\nb", "a\\nc");
+        const ud = unifiedDiff("a\\nb", "a\\nc");
+        const at = addedText("a\\nb", "a\\nc");
+        return { dl, ud, at };
+      })()`,
+      sandbox,
+    );
+    assert.equal(diffSandboxResult.dl.ok, true);
+    assert.equal(diffSandboxResult.ud.ok, true);
+    assert.equal(diffSandboxResult.at.ok, true);
+    assert.equal(diffSandboxResult.at.value, "c");
 
     const task = makeTask();
     const policy = makePolicy();
